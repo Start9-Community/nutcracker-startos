@@ -1,2 +1,15 @@
 .git
 .gitmodules
+node_modules
+javascript
+ncc-cache
+docker-images
+*.s9pk
+upstream-project/*
+!upstream-project/cashu
+admin-ui/*
+!admin-ui/package.json
+!admin-ui/package-lock.json
+!admin-ui/server.js
+!admin-ui/public
+!admin-ui/LICENSE
