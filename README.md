@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="icon.png" alt="Nutcracker logo" width="21%" />
+  <img src="dashboard/public/shell-stamp.svg" alt="Nutcracker shell stamp" width="21%" />
 </p>
 
 # Nutcracker on StartOS
