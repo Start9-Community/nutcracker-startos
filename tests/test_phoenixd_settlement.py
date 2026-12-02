@@ -1,4 +1,5 @@
 """Private regression checks. All records and the wallet transport are synthetic."""
+import asyncio
 import sqlite3
 import unittest
 from types import SimpleNamespace
@@ -31,6 +32,8 @@ class Settlement(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, json=dict(paymentPreimage="ab"*32, routingFeeSat=1))
             self.fail("unexpected wallet request")
         self.backend = object.__new__(PhoenixdWallet)
+        self.backend._receipt_check_lock = asyncio.Lock()
+        self.backend._receipt_check_until = 0.0
         self.backend.endpoint = "http://fixture.invalid"
         self.backend.client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
         self.addAsyncCleanup(self.backend.client.aclose)
@@ -61,6 +64,28 @@ class Settlement(unittest.IsolatedAsyncioTestCase):
     async def test_compatible_wallet_returns_new_invoice(self):
         self.record.update(isPaid=False, receivedSat=0, spendableMsat=0, completedAt=None)
         self.assertTrue((await self.backend.create_invoice(Amount(Unit.sat, 100))).ok)
+
+    async def test_discovery_keeps_redemption_and_onchain_available(self):
+        from cashu.core.models import MintMethodSetting
+        from cashu.mint.features import LedgerFeatures
+        def state():
+            return SimpleNamespace(mint_info=SimpleNamespace(nuts={
+                4: {"methods": [MintMethodSetting(method=m, unit="sat") for m in ("bolt11", "onchain")], "disabled": False},
+                5: {"methods": ["bolt11"], "disabled": False},
+            }), backends={Method.bolt11: {Unit.sat: self.backend}})
+        self.info.clear()
+        info = await LedgerFeatures.advertised_mint_info(state())
+        self.assertEqual([m.method for m in info.nuts[4]["methods"]], ["onchain"])
+        self.assertFalse(info.nuts[4]["disabled"])
+        self.assertEqual(info.nuts[5]["methods"], ["bolt11"])
+        lightning_only = state()
+        lightning_only.mint_info.nuts[4]["methods"].pop()
+        self.assertTrue((await LedgerFeatures.advertised_mint_info(lightning_only)).nuts[4]["disabled"])
+        self.assertEqual(self.calls.count("/getinfo"), 1)
+        self.info["supportsSpendableReceipts"] = True
+        self.backend._receipt_check_until = 0
+        info = await LedgerFeatures.advertised_mint_info(state())
+        self.assertEqual([m.method for m in info.nuts[4]["methods"]], ["bolt11", "onchain"])
 
     async def test_fee_floor_and_operator_reserve(self):
         for msat, percent, sats in [(1000,0,100), (25_000_000,0,104),

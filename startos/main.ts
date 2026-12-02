@@ -155,7 +155,57 @@ export const main = sdk.setupMain(async ({ effects }) => {
     subpath: null,
     mountpoint: '/stats',
   } as const
-  const withStats = withMint.addDaemon('stats', () =>
+  const withDeposits = withMint.addHealthCheck('lightning-deposits', {
+    ready: {
+      display: i18n('Lightning deposits'),
+      trigger: sdk.trigger.cooldownTrigger(15_000),
+      fn: async () => {
+        if (config?.advanced.peg_out_only) {
+          return {
+            result: 'disabled',
+            message: i18n('Paused by Redemptions Only.'),
+          }
+        }
+        try {
+          const response = await fetch(
+            `http://127.0.0.1:${MINT_PORT}/v1/info`,
+            {
+              signal: AbortSignal.timeout(5000),
+            },
+          )
+          if (!response.ok) throw new Error('Mint info unavailable')
+          const methods = (await response.json()).nuts['4'].methods
+          if (
+            methods.some(
+              (m: { method: string; unit: string }) =>
+                m.method === 'bolt11' && m.unit === 'sat',
+            )
+          ) {
+            return {
+              result: 'success',
+              message: i18n('Ready to accept Lightning deposits.'),
+            }
+          }
+          return {
+            result: 'disabled',
+            message: i18n(
+              'Paused until phoenixd can verify spendable receipts.',
+            ),
+          }
+        } catch {
+          return {
+            result: 'loading',
+            message: i18n(
+              'Waiting for the mint to report its deposit methods.',
+            ),
+          }
+        }
+      },
+    },
+    requires: ['primary'],
+  })
+
+  const withStats = withDeposits.addDaemon('stats', () =>
     adminPasswordHash
       ? {
           subcontainer: sdk.SubContainer.of(

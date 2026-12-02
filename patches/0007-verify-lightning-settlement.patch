@@ -1,8 +1,13 @@
 diff --git a/cashu/lightning/phoenixd.py b/cashu/lightning/phoenixd.py
-index ea4c4a3..173f4b8 100644
+index ea4c4a3..fa0ce8f 100644
 --- a/cashu/lightning/phoenixd.py
 +++ b/cashu/lightning/phoenixd.py
-@@ -9,7 +9,7 @@ import httpx
+@@ -1,3 +1,4 @@
++import asyncio
+ import json
+ import math
+ import os
+@@ -9,7 +10,7 @@ import httpx
  from loguru import logger
  
  from ..core.base import Amount, MeltQuote, Unit
@@ -11,7 +16,7 @@ index ea4c4a3..173f4b8 100644
  from ..core.models import PostMeltQuoteRequest
  from ..core.settings import settings
  from .base import (
-@@ -34,6 +34,11 @@ PHOENIXD_FAILED_SENDS_FILE = os.environ.get(
+@@ -34,6 +35,11 @@ PHOENIXD_FAILED_SENDS_FILE = os.environ.get(
  )
  
  
@@ -23,17 +28,41 @@ index ea4c4a3..173f4b8 100644
  class PhoenixdWallet(LightningBackend):
      """phoenixd (ACINQ) SAT backend for the Nutshell mint.
  
-@@ -151,6 +156,17 @@ class PhoenixdWallet(LightningBackend):
+@@ -72,6 +78,9 @@ class PhoenixdWallet(LightningBackend):
+ 
+         # phoenixd uses HTTP basic auth: empty username, http-password as password.
+         self.client = httpx.AsyncClient(auth=("", password), timeout=40)
++        self._receipt_check_lock = asyncio.Lock()
++        self._receipt_check_until = 0.0
++        self._receipt_capable = False
+         self._ws_password = password
+         self._failed_sends: set = set()
+         self._load_failed_sends()
+@@ -141,6 +150,19 @@ class PhoenixdWallet(LightningBackend):
+         return StatusResponse(balance=Amount(Unit.sat, int(data.get("balanceSat", 0))))
+ 
+     # ------------------------------------------------------------ create invoice
++    async def supports_spendable_receipts(self, *, fresh: bool = False) -> bool:
++        # Discovery is public and frequently polled. Always recheck at invoice creation.
++        async with self._receipt_check_lock:
++            if fresh or time.monotonic() >= self._receipt_check_until:
++                try:
++                    info = await self.client.get(f"{self.endpoint}/getinfo", timeout=3.0)
++                    info.raise_for_status()
++                    self._receipt_capable = info.json().get("supportsSpendableReceipts") is True
++                except (ValueError, AttributeError, httpx.HTTPError):
++                    self._receipt_capable = False
++                self._receipt_check_until = time.monotonic() + 10
++            return self._receipt_capable
++
+     async def create_invoice(
+         self,
+         amount: Amount,
+@@ -151,6 +173,11 @@ class PhoenixdWallet(LightningBackend):
          self.assert_unit_supported(amount.unit)
          sats = amount.to(Unit.sat).amount
  
-+        try:
-+            info = await self.client.get(f"{self.endpoint}/getinfo")
-+            info.raise_for_status()
-+            capable = info.json().get("supportsSpendableReceipts") is True
-+        except (ValueError, AttributeError, httpx.HTTPError):
-+            capable = False
-+        if not capable:
++        if not await self.supports_spendable_receipts(fresh=True):
 +            raise LightningError(
 +                "Lightning deposits are paused until phoenixd can verify spendable receipts."
 +            )
@@ -41,7 +70,7 @@ index ea4c4a3..173f4b8 100644
          data = {"amountSat": sats, "externalId": "cashu-mint"}
          if description_hash:
              data["descriptionHash"] = description_hash.hex()
-@@ -180,15 +196,18 @@ class PhoenixdWallet(LightningBackend):
+@@ -180,15 +207,18 @@ class PhoenixdWallet(LightningBackend):
          self, quote: MeltQuote, fee_limit_msat: int
      ) -> PaymentResponse:
          # Derive the payment hash up front so a timeout is still re-checkable.
@@ -66,7 +95,7 @@ index ea4c4a3..173f4b8 100644
          data = {"invoice": quote.request}
          if amountless:
              # amountless invoice: phoenixd needs an explicit amount
-@@ -263,10 +282,21 @@ class PhoenixdWallet(LightningBackend):
+@@ -263,10 +293,21 @@ class PhoenixdWallet(LightningBackend):
          except Exception as exc:
              return PaymentStatus(result=PaymentStatusResult.ERROR, error_message=str(exc))
  
@@ -92,7 +121,7 @@ index ea4c4a3..173f4b8 100644
          if data.get("isExpired"):
              return PaymentStatus(result=PaymentStatusResult.FAILED)
          return PaymentStatus(result=PaymentStatusResult.PENDING)
-@@ -316,18 +346,16 @@ class PhoenixdWallet(LightningBackend):
+@@ -316,18 +357,16 @@ class PhoenixdWallet(LightningBackend):
      async def get_payment_quote(
          self, melt_quote: PostMeltQuoteRequest
      ) -> PaymentQuoteResponse:
@@ -118,6 +147,45 @@ index ea4c4a3..173f4b8 100644
              amount_msat * settings.lightning_fee_percent / 100,
              settings.lightning_reserve_fee_min,
          )
+diff --git a/cashu/mint/features.py b/cashu/mint/features.py
+index c7d1264..10a932a 100644
+--- a/cashu/mint/features.py
++++ b/cashu/mint/features.py
+@@ -1,6 +1,6 @@
+ from typing import Any, Dict, List, Union
+ 
+-from ..core.base import Method
++from ..core.base import Method, Unit
+ from ..core.json_rpc.base import JSONRPCSubscriptionKinds
+ from ..core.mint_info import MintInfo
+ from ..core.models import (
+@@ -29,6 +29,7 @@ from ..core.nuts.nuts import (
+     WEBSOCKETS_NUT,
+ )
+ from ..core.settings import settings
++from ..lightning.phoenixd import PhoenixdWallet
+ from ..mint.protocols import SupportsBackends, SupportsPubkey
+ from ..payment import payment_method_registry
+ 
+@@ -44,6 +45,18 @@ _CLIENT_ID = "client_id"
+ 
+ 
+ class LedgerFeatures(SupportsBackends, SupportsPubkey):
++    async def advertised_mint_info(self) -> MintInfo:
++        info = self.mint_info
++        issuance = info.nuts[MINT_NUT]
++        for method in list(issuance["methods"]):
++            if method.method != Method.bolt11.name:
++                continue
++            backend = self.backends[Method.bolt11][Unit[method.unit]]
++            if isinstance(backend, PhoenixdWallet) and not await backend.supports_spendable_receipts():
++                issuance["methods"].remove(method)
++        issuance["disabled"] = not issuance["methods"]
++        return info
++
+     @property
+     def mint_info(self) -> MintInfo:
+         contact_info = [
 diff --git a/cashu/mint/ledger.py b/cashu/mint/ledger.py
 index 64283eb..468df39 100644
 --- a/cashu/mint/ledger.py
@@ -180,3 +248,25 @@ index 64283eb..468df39 100644
          # make sure that the proofs are in the same unit as the quote
          self._verify_proofs_unit(proofs, expected_unit=unit)
  
+diff --git a/cashu/mint/router.py b/cashu/mint/router.py
+index 6c6e03e..e062959 100644
+--- a/cashu/mint/router.py
++++ b/cashu/mint/router.py
+@@ -86,7 +86,7 @@ def format_limit(amount: int, unit: str) -> str:
+     response_class=HTMLResponse,
+ )
+ async def index(request: Request) -> HTMLResponse:
+-    mint_info = ledger.mint_info
++    mint_info = await ledger.advertised_mint_info()
+ 
+     name = mint_info.name or "Nutshell Mint"
+     description = mint_info.description or ""
+@@ -244,7 +244,7 @@ async def index(request: Request) -> HTMLResponse:
+ )
+ async def info() -> GetInfoResponse:
+     logger.trace("> GET /v1/info")
+-    mint_info = ledger.mint_info
++    mint_info = await ledger.advertised_mint_info()
+     return GetInfoResponse(
+         name=mint_info.name,
+         pubkey=mint_info.pubkey,

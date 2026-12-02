@@ -64,6 +64,7 @@ The build copies Nutshell's source from the submodule over the image's `/app/cas
 | `0004-mask-secrets-in-startup-log` | Masks secrets in the startup log: nested payment-backend options, and any setting named like a credential (upstream's fixed list prints `mint_phoenixd_api_password` and `mint_lnd_rpc_macaroon` in the clear) | Upstream masks by name |
 | `0005-phoenixd-lightning-backend` | `PhoenixdWallet`, a bolt11 backend for phoenixd | Upstream ships a phoenixd backend |
 | `0006-payment-state-safety` | Payment-state safety, method-wide redemptions-only enforcement, separate deposit confirmation advertising, chain-only onchain settlement, and reusable-quote CLI amounts | Upstream includes these lifecycle, method-setting and CLI guarantees |
+| `0007-verify-lightning-settlement` | Per-invoice Lightning backing, wallet discovery and withdrawal reserves | The upstream backend verifies spendable receipts and reserves the configured routing maximum |
 
 `UPDATING.md` describes how the patches are regenerated and checked on a version bump.
 
@@ -264,3 +265,5 @@ health_checks:
   - stats # publishes the dashboard summary
   - admin-ui # displayed "Admin Dashboard"
 ```
+
+**Lightning deposits.** The StartOS health check and the wallet’s NUT-04 method list show whether the mint accepts new Lightning deposits. Stock phoenixd pauses this method. Redemptions and enabled onchain deposits remain available.

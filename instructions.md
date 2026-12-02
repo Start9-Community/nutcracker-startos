@@ -89,4 +89,6 @@ A stale backup forgets which tokens were spent afterward. Those tokens can becom
 
 ### Lightning settlement
 
+In StartOS, open **Health Checks → Lightning deposits** to see whether wallets can request an invoice. When paused, wallets can still redeem eCash and use onchain deposits if enabled.
+
 Lightning deposits require phoenixd to report the spendable amount for each invoice. Stock phoenixd 0.9.2 lacks that field, so Nutcracker declines new Lightning deposit requests before showing an invoice. A previously paid invoice stays pending if the wallet cannot confirm full backing. Contact the mint operator before paying again. Lightning withdrawals reserve at least 4 sats plus 0.4%, rounded up. Higher operator settings still apply. Request a fresh withdrawal quote if an old reserve is too low. Unused reserve returns as change.
