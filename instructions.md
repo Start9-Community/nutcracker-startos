@@ -1,7 +1,7 @@
 # Nutcracker
 
 > [!IMPORTANT]
-> **Install phoenixd first.** Nutcracker settles every Lightning deposit and withdrawal, and every onchain withdrawal, through it, and will not start without it. Start phoenixd once and fund its channel before you take deposits.
+> **Install phoenixd first.** Nutcracker uses it for Lightning redemptions and onchain withdrawals, and will not start without it. Stock phoenixd cannot verify Lightning deposits; enable onchain deposits to issue new eCash. Fund phoenixd's channel before serving withdrawals.
 
 > [!WARNING]
 > **You are holding other people's money.** A Cashu mint issues bearer tokens against bitcoin you custody. Losing the mint seed prevents redemption; losing the database removes its record of spent tokens and makes further operation unsafe. Back up early, back up after real activity, and confirm at least once that a backup restores.
@@ -22,13 +22,13 @@
 
 ## Getting set up
 
-Nutcracker starts with working defaults. Do these in order:
+Nutcracker starts with onchain switched off and Lightning deposits paused on stock phoenixd. Enable onchain to accept new deposits. Do these in order:
 
 1. **Install and start phoenixd, and fund its channel.** Nutcracker will not start until it can reach phoenixd.
-2. **Start Nutcracker.** It creates its own mint seed on first install and comes up on the defaults, with Lightning only.
+2. **Start Nutcracker.** It creates its own mint seed on first install. The **Lightning deposits** health check reports the pause; Lightning redemptions remain available.
 3. **Run *Mint Info*.** Give the mint a name and a description. Wallets show this to people before they trust the mint with money. Add the contact and policy links you want published, and do this before you share the address.
 4. **Run *Advanced Settings* if you want limits on Lightning deposits and withdrawals.** These start unlimited. The balance setting only controls acceptance of new Lightning invoices; it does not cap issuance from existing quotes or onchain deposits.
-5. **Switch on onchain, if you want it.** Install Fulcrum and let it finish syncing, then run *Onchain Settings* and turn on *Onchain Deposits and Withdrawals*. Nutcracker creates the deposit wallet the next time it starts.
+5. **Switch on onchain to accept deposits with stock phoenixd.** Install Fulcrum and let it finish syncing, then run *Onchain Settings* and turn on *Onchain Deposits and Withdrawals*. Nutcracker creates the deposit wallet the next time it starts. Use a wallet that supports the onchain method.
 6. **Run *Set Admin Password*** to open the admin dashboard. Save the password it shows; only a hash of it is kept.
 7. **Take a backup.** Verify a restore in isolation, without accepting payments or redemptions. Never serve the same mint from two instances.
 

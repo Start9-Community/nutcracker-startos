@@ -87,6 +87,35 @@ class Settlement(unittest.IsolatedAsyncioTestCase):
         info = await LedgerFeatures.advertised_mint_info(state())
         self.assertEqual([m.method for m in info.nuts[4]["methods"]], ["bolt11", "onchain"])
 
+    async def test_landing_page_matches_advertised_methods(self):
+        with patch.dict("sys.modules", {"cashu.mint.startup": SimpleNamespace(ledger=None)}):
+            from cashu.mint import router
+
+        for mint_methods, melt_methods in [([], ["bolt11"]), (["onchain"], ["bolt11"]),
+                                           (["bolt11"], ["bolt11"]), ([], [])]:
+            with self.subTest(mint_methods=mint_methods, melt_methods=melt_methods):
+                info = SimpleNamespace(
+                    name=None, description=None, description_long=None, motd=None,
+                    pubkey=None, version=None, contact=None, icon_url=None,
+                    nuts={
+                        4: {"methods": [SimpleNamespace(method=m) for m in mint_methods],
+                            "disabled": not mint_methods},
+                        5: {"methods": [SimpleNamespace(method=m) for m in melt_methods],
+                            "disabled": not melt_methods},
+                    },
+                )
+                ledger = SimpleNamespace(
+                    advertised_mint_info=AsyncMock(return_value=info), keysets={},
+                )
+                with patch.object(router, "ledger", ledger), patch.object(
+                    router.templates, "TemplateResponse", side_effect=lambda name, context: context
+                ):
+                    context = await router.index(SimpleNamespace(base_url="http://fixture.invalid/"))
+                self.assertEqual(context["mint_methods"], [m.upper() for m in mint_methods])
+                self.assertEqual(context["melt_methods"], [m.upper() for m in melt_methods])
+                self.assertEqual(context["mint_disabled"], not mint_methods)
+                self.assertEqual(context["melt_disabled"], not melt_methods)
+
     async def test_fee_floor_and_operator_reserve(self):
         for msat, percent, sats in [(1000,0,100), (25_000_000,0,104),
                                      (100_000_001,0,405), (100_000_000,1.5,1500)]:

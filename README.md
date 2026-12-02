@@ -54,7 +54,7 @@ The build copies Nutshell's source from the submodule over the image's `/app/cas
 
 ### Patches
 
-`patches/` holds six patches, applied in order. Each one's header says when it retires.
+`patches/` holds seven patches, applied in order. Each one's header says when it retires.
 
 | Patch | Adds | Retires when |
 | ----- | ---- | ------------ |
@@ -64,7 +64,7 @@ The build copies Nutshell's source from the submodule over the image's `/app/cas
 | `0004-mask-secrets-in-startup-log` | Masks secrets in the startup log: nested payment-backend options, and any setting named like a credential (upstream's fixed list prints `mint_phoenixd_api_password` and `mint_lnd_rpc_macaroon` in the clear) | Upstream masks by name |
 | `0005-phoenixd-lightning-backend` | `PhoenixdWallet`, a bolt11 backend for phoenixd | Upstream ships a phoenixd backend |
 | `0006-payment-state-safety` | Payment-state safety, method-wide redemptions-only enforcement, separate deposit confirmation advertising, chain-only onchain settlement, and reusable-quote CLI amounts | Upstream includes these lifecycle, method-setting and CLI guarantees |
-| `0007-verify-lightning-settlement` | Per-invoice Lightning backing, wallet discovery and withdrawal reserves | The upstream backend verifies spendable receipts and reserves the configured routing maximum |
+| `0007-verify-lightning-settlement` | Per-invoice Lightning backing, consistent deposit availability in discovery and the landing page, and withdrawal reserves | Upstream verifies spendable receipts before issuance, advertises deposit availability consistently, and reserves phoenixd's routing maximum |
 
 `UPDATING.md` describes how the patches are regenerated and checked on a version bump.
 
@@ -129,13 +129,13 @@ StartOS terminates TLS for both interfaces. The dashboard uses the public Cashu 
 
 Install phoenixd first and start it once, so it exports its password. Then install Nutcracker.
 
-At install the package generates the mint seed and seeds `config.yaml` with defaults; onchain starts switched off. On every start it resolves phoenixd's bridge address, reads its password, builds the environment and launches the mint.
+At install the package generates the mint seed and seeds `config.yaml` with defaults; onchain starts switched off. Stock phoenixd pauses Lightning deposits, so accepting new deposits requires enabling onchain and using an onchain-capable wallet. Lightning redemptions remain available. On every start it resolves phoenixd's bridge address, reads its password, builds the environment and launches the mint.
 
 When the operator switches onchain on, the next start also resolves Fulcrum's bridge address and runs the `deposit-wallet` oneshot before the mint. The oneshot creates `onchain/deposit.mnemonic` with `O_EXCL` if it does not exist, and never touches an existing one, so a restored phrase survives.
 
 ## Actions
 
-Six actions, all user-facing, none required for a working Lightning mint. Each takes effect on the next restart.
+Six actions, all user-facing. Onchain Settings is required to accept new deposits with stock phoenixd. Each takes effect on the next restart.
 
 ### Mint Info
 
@@ -143,7 +143,7 @@ The `mint_info` group: NUT-06 name, descriptions, message of the day, contacts a
 
 ### Lightning Fees
 
-The percentage and the minimum reserve (in sats) held back on each outgoing Lightning payment. Both are reserves; `PhoenixdWallet` charges the routing fee phoenixd reports and returns the rest as change. phoenixd's API has no per-payment fee cap; any fee above the submitted reserve is borne by the mint. Idempotent.
+The percentage and the minimum reserve (in sats) held back on each outgoing Lightning payment. `PhoenixdWallet` reserves the greatest of those settings and phoenixd 0.9.2's routing maximum of 4 sats plus 0.4%, rounded up. It charges the routing fee phoenixd reports and returns the rest as change. Older quotes below that routing maximum are rejected before locking the wallet's inputs; request a fresh quote. Idempotent.
 
 ### Onchain Settings
 
@@ -172,8 +172,11 @@ Read-only, any status. Reports whether the mint seed and the deposit phrase exis
 | Check | Displayed | Method |
 | ----- | --------- | ------ |
 | `primary` | "Cashu Mint" | Port 3338 is listening |
+| `lightning-deposits` | "Lightning deposits" | NUT-04 advertises `bolt11`/`sat`, checked every 15 seconds |
 | `stats` | "Dashboard statistics" | The summary is current (once an admin password is set). |
 | `admin-ui` | "Admin Dashboard" | `GET /health` on 3339 answers (once a password is set) |
+
+**Lightning deposits.** The StartOS health check, the wallet's NUT-04 method list and the mint landing page show whether the mint accepts new Lightning deposits. Stock phoenixd pauses this method. Redemptions and enabled onchain deposits remain available.
 
 `stats` fails when the summary is more than about a minute old: the collector has stopped or cannot read the ledger, and its log says which. `admin-ui` failing with `stats` green means the dashboard process itself is down.
 
@@ -262,8 +265,7 @@ tasks:
   - set-admin-password # important, while no password is stored
 health_checks:
   - primary # displayed "Cashu Mint"
+  - lightning-deposits # reports new Lightning deposit availability
   - stats # publishes the dashboard summary
   - admin-ui # displayed "Admin Dashboard"
 ```
-
-**Lightning deposits.** The StartOS health check and the wallet’s NUT-04 method list show whether the mint accepts new Lightning deposits. Stock phoenixd pauses this method. Redemptions and enabled onchain deposits remain available.

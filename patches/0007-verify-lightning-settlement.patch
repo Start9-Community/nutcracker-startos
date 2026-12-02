@@ -1,3 +1,8 @@
+Subject: [PATCH] verify Lightning receipts, deposit availability and routing reserves
+
+Retires when: upstream verifies spendable receipts before issuance, advertises deposit availability consistently, and reserves phoenixd's routing maximum.
+Applies after patches 0001 through 0006.
+
 diff --git a/cashu/lightning/phoenixd.py b/cashu/lightning/phoenixd.py
 index ea4c4a3..fa0ce8f 100644
 --- a/cashu/lightning/phoenixd.py
@@ -148,7 +153,7 @@ index ea4c4a3..fa0ce8f 100644
              settings.lightning_reserve_fee_min,
          )
 diff --git a/cashu/mint/features.py b/cashu/mint/features.py
-index c7d1264..10a932a 100644
+index c7d1264..7350d23 100644
 --- a/cashu/mint/features.py
 +++ b/cashu/mint/features.py
 @@ -1,6 +1,6 @@
@@ -167,11 +172,12 @@ index c7d1264..10a932a 100644
  from ..mint.protocols import SupportsBackends, SupportsPubkey
  from ..payment import payment_method_registry
  
-@@ -44,6 +45,18 @@ _CLIENT_ID = "client_id"
+@@ -44,6 +45,19 @@ _CLIENT_ID = "client_id"
  
  
  class LedgerFeatures(SupportsBackends, SupportsPubkey):
 +    async def advertised_mint_info(self) -> MintInfo:
++        """The API and landing page share this deposit-availability snapshot."""
 +        info = self.mint_info
 +        issuance = info.nuts[MINT_NUT]
 +        for method in list(issuance["methods"]):
@@ -249,7 +255,7 @@ index 64283eb..468df39 100644
          self._verify_proofs_unit(proofs, expected_unit=unit)
  
 diff --git a/cashu/mint/router.py b/cashu/mint/router.py
-index 6c6e03e..e062959 100644
+index 6c6e03e..b810ea5 100644
 --- a/cashu/mint/router.py
 +++ b/cashu/mint/router.py
 @@ -86,7 +86,7 @@ def format_limit(amount: int, unit: str) -> str:
@@ -261,6 +267,26 @@ index 6c6e03e..e062959 100644
  
      name = mint_info.name or "Nutshell Mint"
      description = mint_info.description or ""
+@@ -111,7 +111,7 @@ async def index(request: Request) -> HTMLResponse:
+         )
+     )
+ 
+-    method_settings = ledger.create_mint_features()
++    method_settings = mint_info.nuts
+     mint_methods = sorted(
+         {entry.method.upper() for entry in method_settings[MINT_NUT]["methods"]}
+     )
+@@ -226,8 +226,8 @@ async def index(request: Request) -> HTMLResponse:
+         "melt_methods": melt_methods,
+         "mint_limits": mint_limits,
+         "melt_limits": melt_limits,
+-        "mint_disabled": settings.mint_bolt11_disable_mint,
+-        "melt_disabled": settings.mint_bolt11_disable_melt,
++        "mint_disabled": method_settings[MINT_NUT]["disabled"],
++        "melt_disabled": method_settings[MELT_NUT]["disabled"],
+         "supported_features": supported_features,
+         "avatar_letter": avatar_letter,
+     }
 @@ -244,7 +244,7 @@ async def index(request: Request) -> HTMLResponse:
  )
  async def info() -> GetInfoResponse:
