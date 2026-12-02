@@ -1,5 +1,7 @@
-Bound onchain deposit sweeps and preserve historical deposit minimums.
-Retire when upstream enforces equivalent sweep and receipt policies.
+Subject: [PATCH] bound deposit sweeps, journal signed sweeps and apply deposit minimums by confirmation height
+
+Retires when: upstream bounds sweep inputs and fees, reuses an uncertain sweep, and applies deposit minimums by confirmation height.
+Applies after patches 0001 through 0007.
 
 diff --git a/cashu/payment/onchain.py b/cashu/payment/onchain.py
 index 4dbd9f4..2983167 100644
