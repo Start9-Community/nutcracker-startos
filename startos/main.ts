@@ -149,12 +149,6 @@ export const main = sdk.setupMain(async ({ effects }) => {
     requires: onchain ? ['deposit-wallet'] : [],
   })
 
-  // Skipped until Set Admin Password has run; the task says so.
-  const statsMount = {
-    volumeId: 'stats',
-    subpath: null,
-    mountpoint: '/stats',
-  } as const
   const withDeposits = withMint.addHealthCheck('lightning-deposits', {
     ready: {
       display: i18n('Lightning deposits'),
@@ -205,6 +199,12 @@ export const main = sdk.setupMain(async ({ effects }) => {
     requires: ['primary'],
   })
 
+  // Skipped until Set Admin Password has run; the task says so.
+  const statsMount = {
+    volumeId: 'stats',
+    subpath: null,
+    mountpoint: '/stats',
+  } as const
   const withStats = withDeposits.addDaemon('stats', () =>
     adminPasswordHash
       ? {

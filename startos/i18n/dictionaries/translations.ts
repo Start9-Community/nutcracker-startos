@@ -458,7 +458,7 @@ export default {
     108: 'Dépôts Lightning',
     109: 'Les dépôts Lightning sont disponibles.',
     110: 'En pause tant que phoenixd ne peut pas vérifier les fonds disponibles pour chaque paiement.',
-    111: 'En pause en mode remboursements uniquement.',
+    111: 'En pause par le mode « Rachats uniquement ».',
     112: 'En attente des modes de dépôt de la monnaie.',
   },
 } satisfies Record<string, LangDict>

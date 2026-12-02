@@ -24,7 +24,7 @@ Read every upstream release between the packaged and target versions. Check:
 
 ## Regenerating the patches
 
-Patches 0001 through 0005 come from the `nutcracker/<version>` branch of a Nutshell checkout, rebased onto the new tag. Rebase `0006-payment-state-safety.patch` over their resulting source; preserve its lifecycle, method-setting and reusable-quote CLI guarantees until upstream owns them. Rebase `0007-verify-lightning-settlement.patch` last; preserve its spendable-receipt issuance checks, consistent deposit availability in discovery and the landing page, and phoenixd routing-fee reserves until upstream owns them. Each patch is a `git diff` restricted to `cashu/`:
+Patches 0001 through 0005 come from the `nutcracker/<version>` branch of a Nutshell checkout, rebased onto the new tag. Rebase `0006-payment-state-safety.patch` over their resulting source; preserve its lifecycle, method-setting and reusable-quote CLI guarantees until upstream owns them. Rebase `0007-verify-lightning-settlement.patch` last; preserve its spendable-receipt issuance checks, consistent deposit availability in discovery and the landing page, and phoenixd routing-fee reserves until upstream owns them. `fee_floor_msat` in 0007 is phoenixd 0.9.2's trampoline fee; recheck it whenever the phoenixd dependency's version range moves. Each patch is a `git diff` restricted to `cashu/`:
 
 ```sh
 git -C <nutshell> diff <from> <to> -- cashu > patches/000N-<name>.patch   # keep the header block

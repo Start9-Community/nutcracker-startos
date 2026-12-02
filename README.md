@@ -199,6 +199,7 @@ Restoring a stale ledger rolls back the spent-proof records: tokens redeemed aft
 5. **The deposit wallet is hot.** Its phrase is on the service volume and in its backups.
 6. **Upstream database migrations run when the mint starts**, including the patches' `m043` (method data) and `m044` (accounting backfill). A downgrade is not supported.
 7. **Management RPC, OIDC authentication and the Redis cache are not exposed.**
+8. **Lightning deposits need phoenixd to report each payment's spendable amount.** Stock phoenixd 0.9.2 does not, so Lightning deposits stay paused. A Lightning quote paid but not yet issued, or an invoice issued before the pause and paid during it, stays unpaid to the wallet until phoenixd can report that amount; no action releases it.
 
 ---
 

@@ -65,7 +65,7 @@ Figures refresh about every 30 seconds. When they fall behind, the dashboard hid
 ### Actions
 
 - **Mint Info**: the name, descriptions, message of the day, contact details and policy links wallets display for your mint.
-- **Lightning Fees**: how much of each outgoing Lightning payment is held back for routing. Both settings are a reserve, and what isn't needed comes back to the user as change. phoenixd does not accept a per-payment fee cap: if the actual routing fee exceeds the reserve, the mint pays the difference. A high reserve makes withdrawing look expensive.
+- **Lightning Fees**: how much of each outgoing Lightning payment is held back for routing. Both settings are a reserve, and what isn't needed comes back to the user as change. Every withdrawal also reserves at least phoenixd's routing fee, 4 sats plus 0.4% rounded up, so a lower setting has no effect. A high reserve makes withdrawing look expensive.
 - **Onchain Settings**: onchain deposits and withdrawals on or off, the smallest onchain amount, confirmation counts, and the sweep rules.
 - **Advanced Settings**: log level, the fee you charge on inputs, Lightning deposit and withdrawal limits, a balance limit for new Lightning invoices, a withdrawals-only switch, and API rate limiting.
 
@@ -87,8 +87,8 @@ A stale backup forgets which tokens were spent afterward. Those tokens can becom
 
 - **phoenixd is the only Lightning backend.** Core Lightning and LND are not offered.
 
-### Lightning settlement
+### Lightning deposits are paused with stock phoenixd
 
-In StartOS, open **Health Checks → Lightning deposits** to see whether wallets can request an invoice. When paused, wallets can still redeem eCash and use onchain deposits if enabled.
+Nutcracker issues eCash for a Lightning deposit only once phoenixd reports how much of that payment it can spend. Stock phoenixd 0.9.2 does not report it, so Nutcracker declines new Lightning deposits and wallets stop offering them. Redemptions keep working, and so do onchain deposits if you switch them on. The **Lightning deposits** health check shows whether Lightning deposits are open.
 
-Lightning deposits require phoenixd to report the spendable amount for each invoice. Stock phoenixd 0.9.2 lacks that field, so Nutcracker declines new Lightning deposit requests before showing an invoice. A previously paid invoice stays pending if the wallet cannot confirm full backing. Contact the mint operator before paying again. Lightning withdrawals reserve at least 4 sats plus 0.4%, rounded up. Higher operator settings still apply. Request a fresh withdrawal quote if an old reserve is too low. Unused reserve returns as change.
+A Lightning deposit that was paid but not yet issued, or an invoice issued before the pause and paid during it, stays unpaid in the wallet until phoenixd can report its spendable amount. Nutcracker has no action that releases it.
