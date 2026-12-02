@@ -75,7 +75,7 @@ export const buildMintEnvironment = (
     MINT_PHOENIXD_URL: phoenixd.url,
     MINT_PHOENIXD_API_PASSWORD: phoenixd.password,
     MINT_PHOENIXD_FAILED_SENDS_FILE: PHOENIXD_FAILED_SENDS_FILE,
-    LIGHTNING_FEE_PERCENT: String(fees?.fee_percent ?? 0),
+    LIGHTNING_FEE_PERCENT: String(fees?.fee_percent ?? 0.4),
     // The setting is in sats; Nutshell reads LIGHTNING_RESERVE_FEE_MIN in msat.
     LIGHTNING_RESERVE_FEE_MIN: String((fees?.fee_reserve_min ?? 100) * 1000),
     MINT_DATABASE,

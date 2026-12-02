@@ -1,7 +1,7 @@
 # Nutcracker
 
 > [!IMPORTANT]
-> **Install phoenixd first.** Nutcracker settles every Lightning deposit and withdrawal, and every onchain withdrawal, through it, and will not start without it. Start phoenixd once and fund its channel before you take deposits.
+> **Install phoenixd first.** Nutcracker uses it for Lightning redemptions and onchain withdrawals, and will not start without it. Stock phoenixd cannot verify Lightning deposits; enable onchain deposits to issue new eCash. Fund phoenixd's channel before serving withdrawals.
 
 > [!WARNING]
 > **You are holding other people's money.** A Cashu mint issues bearer tokens against bitcoin you custody. Losing the mint seed prevents redemption; losing the database removes its record of spent tokens and makes further operation unsafe. Back up early, back up after real activity, and confirm at least once that a backup restores.
@@ -22,13 +22,13 @@
 
 ## Getting set up
 
-Nutcracker starts with working defaults. Do these in order:
+Nutcracker starts with onchain switched off and Lightning deposits paused on stock phoenixd. Enable onchain to accept new deposits. Do these in order:
 
 1. **Install and start phoenixd, and fund its channel.** Nutcracker will not start until it can reach phoenixd.
-2. **Start Nutcracker.** It creates its own mint seed on first install and comes up on the defaults, with Lightning only.
+2. **Start Nutcracker.** It creates its own mint seed on first install. The **Lightning deposits** health check reports the pause; Lightning redemptions remain available.
 3. **Run *Mint Info*.** Give the mint a name and a description. Wallets show this to people before they trust the mint with money. Add the contact and policy links you want published, and do this before you share the address.
 4. **Run *Advanced Settings* if you want limits on Lightning deposits and withdrawals.** These start unlimited. The balance setting only controls acceptance of new Lightning invoices; it does not cap issuance from existing quotes or onchain deposits.
-5. **Switch on onchain, if you want it.** Install Fulcrum and let it finish syncing, then run *Onchain Settings* and turn on *Onchain Deposits and Withdrawals*. Nutcracker creates the deposit wallet the next time it starts.
+5. **Switch on onchain to accept deposits with stock phoenixd.** Install Fulcrum and let it finish syncing, then run *Onchain Settings* and turn on *Onchain Deposits and Withdrawals*. Nutcracker creates the deposit wallet the next time it starts. Use a wallet that supports the onchain method.
 6. **Run *Set Admin Password*** to open the admin dashboard. Save the password it shows; only a hash of it is kept.
 7. **Take a backup.** Verify a restore in isolation, without accepting payments or redemptions. Never serve the same mint from two instances.
 
@@ -65,7 +65,7 @@ Figures refresh about every 30 seconds. When they fall behind, the dashboard hid
 ### Actions
 
 - **Mint Info**: the name, descriptions, message of the day, contact details and policy links wallets display for your mint.
-- **Lightning Fees**: how much of each outgoing Lightning payment is held back for routing. Both settings are a reserve, and what isn't needed comes back to the user as change. phoenixd does not accept a per-payment fee cap: if the actual routing fee exceeds the reserve, the mint pays the difference. A high reserve makes withdrawing look expensive.
+- **Lightning Fees**: how much of each outgoing Lightning payment is held back for routing. Both settings are a reserve, and what isn't needed comes back to the user as change. Every withdrawal also reserves at least phoenixd's routing fee, 4 sats plus 0.4% rounded up, so a lower setting has no effect. A high reserve makes withdrawing look expensive.
 - **Onchain Settings**: onchain deposits and withdrawals on or off, the smallest onchain amount, confirmation counts, and the sweep rules.
 - **Advanced Settings**: log level, the fee you charge on inputs, Lightning deposit and withdrawal limits, a balance limit for new Lightning invoices, a withdrawals-only switch, and API rate limiting.
 
@@ -86,3 +86,9 @@ A stale backup forgets which tokens were spent afterward. Those tokens can becom
 ## Limitations
 
 - **phoenixd is the only Lightning backend.** Core Lightning and LND are not offered.
+
+### Lightning deposits are paused with stock phoenixd
+
+Nutcracker issues eCash for a Lightning deposit only once phoenixd reports how much of that payment it can spend. Stock phoenixd 0.9.2 does not report it, so Nutcracker declines new Lightning deposits and wallets stop offering them. Redemptions keep working, and so do onchain deposits if you switch them on. The **Lightning deposits** health check shows whether Lightning deposits are open.
+
+A Lightning deposit that was paid but not yet issued, or an invoice issued before the pause and paid during it, stays unpaid in the wallet until phoenixd can report its spendable amount. Nutcracker has no action that releases it.

@@ -124,6 +124,11 @@ const dict = {
   'Dashboard statistics': 105,
   'Dashboard statistics are current': 106,
   'Waiting for current mint statistics': 107,
+  'Lightning deposits': 108,
+  'Ready to accept Lightning deposits.': 109,
+  'Paused until phoenixd can verify spendable receipts.': 110,
+  'Paused by Redemptions Only.': 111,
+  'Waiting for the mint to report its deposit methods.': 112,
 } as const
 
 /**
