@@ -27,10 +27,10 @@ const mintInfoShape = z
 
 const feesShape = z
   .looseObject({
-    fee_percent: z.number().catch(0),
+    fee_percent: z.number().catch(0.4),
     fee_reserve_min: z.number().int().min(0).catch(100),
   })
-  .catch({ fee_percent: 0, fee_reserve_min: 100 })
+  .catch({ fee_percent: 0.4, fee_reserve_min: 100 })
 
 const advancedShape = z
   .looseObject({

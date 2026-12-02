@@ -1,0 +1,182 @@
+diff --git a/cashu/lightning/phoenixd.py b/cashu/lightning/phoenixd.py
+index ea4c4a3..173f4b8 100644
+--- a/cashu/lightning/phoenixd.py
++++ b/cashu/lightning/phoenixd.py
+@@ -9,7 +9,7 @@ import httpx
+ from loguru import logger
+ 
+ from ..core.base import Amount, MeltQuote, Unit
+-from ..core.errors import AmountlessInvoiceNotSupportedError, QuoteExpiredError
++from ..core.errors import AmountlessInvoiceNotSupportedError, LightningError, QuoteExpiredError
+ from ..core.models import PostMeltQuoteRequest
+ from ..core.settings import settings
+ from .base import (
+@@ -34,6 +34,11 @@ PHOENIXD_FAILED_SENDS_FILE = os.environ.get(
+ )
+ 
+ 
++def fee_floor_msat(amount_msat: int) -> int:
++    """phoenixd 0.9.2 trampoline maximum, rounded up to a millisatoshi."""
++    return 4000 + (amount_msat * 4000 + 999999) // 1000000
++
++
+ class PhoenixdWallet(LightningBackend):
+     """phoenixd (ACINQ) SAT backend for the Nutshell mint.
+ 
+@@ -151,6 +156,17 @@ class PhoenixdWallet(LightningBackend):
+         self.assert_unit_supported(amount.unit)
+         sats = amount.to(Unit.sat).amount
+ 
++        try:
++            info = await self.client.get(f"{self.endpoint}/getinfo")
++            info.raise_for_status()
++            capable = info.json().get("supportsSpendableReceipts") is True
++        except (ValueError, AttributeError, httpx.HTTPError):
++            capable = False
++        if not capable:
++            raise LightningError(
++                "Lightning deposits are paused until phoenixd can verify spendable receipts."
++            )
++
+         data = {"amountSat": sats, "externalId": "cashu-mint"}
+         if description_hash:
+             data["descriptionHash"] = description_hash.hex()
+@@ -180,15 +196,18 @@ class PhoenixdWallet(LightningBackend):
+         self, quote: MeltQuote, fee_limit_msat: int
+     ) -> PaymentResponse:
+         # Derive the payment hash up front so a timeout is still re-checkable.
+-        payment_hash = None
+-        amountless = False
+         try:
+             decoded = bolt11lib.decode(quote.request)
+-            payment_hash = decoded.payment_hash
+-            amountless = not decoded.amount_msat
+         except Exception:
+-            pass
+-
++            return PaymentResponse(result=PaymentResult.FAILED,
++                                   error_message="Invalid Lightning invoice.")
++        payment_hash = decoded.payment_hash
++        amountless = not decoded.amount_msat
++        amount_msat = decoded.amount_msat or quote.amount * 1000
++        if (not payment_hash or amount_msat <= 0 or
++                fee_limit_msat < fee_floor_msat(amount_msat)):
++            return PaymentResponse(result=PaymentResult.FAILED, checking_id=payment_hash,
++                                   error_message="Request a new Lightning fee quote.")
+         data = {"invoice": quote.request}
+         if amountless:
+             # amountless invoice: phoenixd needs an explicit amount
+@@ -263,10 +282,21 @@ class PhoenixdWallet(LightningBackend):
+         except Exception as exc:
+             return PaymentStatus(result=PaymentStatusResult.ERROR, error_message=str(exc))
+ 
+-        if data.get("isPaid"):
+-            return PaymentStatus(
+-                result=PaymentStatusResult.SETTLED, preimage=data.get("preimage")
+-            )
++        if data.get("isPaid") is True:
++            amount = data.get("requestedSat")
++            received = data.get("receivedSat")
++            completed = data.get("completedAt")
++            if (data.get("paymentHash") != checking_id or
++                    type(amount) is not int or amount <= 0 or
++                    type(received) is not int or received < amount or
++                    type(completed) is not int or completed <= 0):
++                return PaymentStatus(result=PaymentStatusResult.PENDING)
++            backed = data.get("spendableMsat")
++            if type(backed) is not int or backed < amount * 1000:
++                return PaymentStatus(result=PaymentStatusResult.PENDING)
++            return PaymentStatus(result=PaymentStatusResult.SETTLED,
++                                 amount_paid=Amount(Unit.sat, amount),
++                                 preimage=data.get("preimage"))
+         if data.get("isExpired"):
+             return PaymentStatus(result=PaymentStatusResult.FAILED)
+         return PaymentStatus(result=PaymentStatusResult.PENDING)
+@@ -316,18 +346,16 @@ class PhoenixdWallet(LightningBackend):
+     async def get_payment_quote(
+         self, melt_quote: PostMeltQuoteRequest
+     ) -> PaymentQuoteResponse:
+-        try:
+-            decoded = bolt11lib.decode(melt_quote.request)
+-            amount_msat = decoded.amount_msat or 0
+-            payment_hash = decoded.payment_hash
+-        except Exception:
+-            amount_msat = 0
+-            payment_hash = melt_quote.request
+-
+-        amount_sat = math.ceil(amount_msat / 1000)
++        decoded = bolt11lib.decode(melt_quote.request)
++        amount_msat = decoded.amount_msat
++        if not amount_msat:
++            raise AmountlessInvoiceNotSupportedError("invoice has no amount")
++        payment_hash = decoded.payment_hash
++        amount_sat = (amount_msat + 999) // 1000
+         # Same reserve rule as the other backends: a percentage of the amount
+         # with a floor, both from LIGHTNING_FEE_PERCENT / LIGHTNING_RESERVE_FEE_MIN.
+         fee_msat = max(
++            fee_floor_msat(amount_msat),
+             amount_msat * settings.lightning_fee_percent / 100,
+             settings.lightning_reserve_fee_min,
+         )
+diff --git a/cashu/mint/ledger.py b/cashu/mint/ledger.py
+index 64283eb..468df39 100644
+--- a/cashu/mint/ledger.py
++++ b/cashu/mint/ledger.py
+@@ -795,6 +795,28 @@ class Ledger(
+         unit, method = self._verify_and_get_unit_method(quote.unit, quote.method)
+ 
+         plugin = payment_method_registry.get(quote.method)
++        # A pre-upgrade PAID quote may still be awaiting issuance. Verify
++        # external backing before the same quote reaches single or batch mint.
++        from ..lightning.phoenixd import PhoenixdWallet
++        backend = self._get_backend(method, unit) if method == Method.bolt11 else None
++        if quote.paid and method == Method.bolt11 and isinstance(backend, PhoenixdWallet):
++            internal = await self.db.fetchone(
++                f"SELECT 1 FROM {self.db.table_with_schema('melt_quotes')} "
++                "WHERE request = :request AND checking_id = :checking_id AND method = :method "
++                "AND unit = :unit AND amount = :amount AND state = 'PAID' "
++                "AND paid_time = :paid_time AND fee_reserve = 0 AND fee_paid = 0 "
++                "AND (proof IS NULL OR proof = '')",
++                {"request": quote.request, "checking_id": quote.checking_id,
++                 "method": quote.method, "unit": quote.unit, "amount": quote.amount,
++                 "paid_time": self.db.to_timestamp(self.db.timestamp_from_seconds(quote.paid_time))
++                              if quote.paid_time else None},
++            )
++            if not internal:
++                status = await backend.get_invoice_status(quote.checking_id)
++                if (not status.settled or status.amount_paid is None
++                        or status.amount_paid.to(unit).amount != quote.amount):
++                    return quote.model_copy(update={"state_val": MintQuoteState.unpaid,
++                                                    "amount_paid": 0})
+         if not quote.pending and (quote.unpaid or plugin.allows_partial_mint):
+             if not quote.checking_id:
+                 raise CashuError("quote has no checking id")
+@@ -822,6 +844,9 @@ class Ledger(
+             reported_paid = (
+                 status.amount_paid.to(unit).amount if status.amount_paid else None
+             )
++            if method == Method.bolt11 and isinstance(backend, PhoenixdWallet):
++                if not status.settled or reported_paid != quote.amount:
++                    return quote
+             if status.settled and reported_paid is None:
+                 reported_paid = quote.amount
+             if reported_paid is not None and reported_paid > (quote.amount_paid or 0):
+@@ -1668,6 +1693,18 @@ class Ledger(
+         )
+         plugin = payment_method_registry.get(melt_quote.method)
+ 
++        if method == Method.bolt11:
++            from ..lightning.phoenixd import PhoenixdWallet, fee_floor_msat
++
++            if isinstance(self._get_backend(method, unit), PhoenixdWallet):
++                internal = await self._get_internal_mint_quote(
++                    melt_quote.request, melt_quote.unit, melt_quote.method
++                )
++                if not internal and melt_quote.fee_reserve * 1000 < fee_floor_msat(
++                    melt_quote.amount * 1000
++                ):
++                    raise TransactionError("Request a new Lightning fee quote.")
++
+         # make sure that the proofs are in the same unit as the quote
+         self._verify_proofs_unit(proofs, expected_unit=unit)
+ 
