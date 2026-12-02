@@ -54,7 +54,7 @@ The build copies Nutshell's source from the submodule over the image's `/app/cas
 
 ### Patches
 
-`patches/` holds seven patches, applied in order. Each one's header says when it retires.
+`patches/` holds eight patches, applied in order. Each one's header says when it retires.
 
 | Patch | Adds | Retires when |
 | ----- | ---- | ------------ |
@@ -65,7 +65,7 @@ The build copies Nutshell's source from the submodule over the image's `/app/cas
 | `0005-phoenixd-lightning-backend` | `PhoenixdWallet`, a bolt11 backend for phoenixd | Upstream ships a phoenixd backend |
 | `0006-payment-state-safety` | Payment-state safety, method-wide redemptions-only enforcement, separate deposit confirmation advertising, chain-only onchain settlement, and reusable-quote CLI amounts | Upstream includes these lifecycle, method-setting and CLI guarantees |
 | `0007-verify-lightning-settlement` | Per-invoice Lightning backing, consistent deposit availability in discovery and the landing page, and withdrawal reserves | Upstream verifies spendable receipts before issuance, advertises deposit availability consistently, and reserves phoenixd's routing maximum |
-| `0008-bound-onchain-sweeps` | Limits sweeps to 64 inputs and 5% in mining fees, retries smaller batches, and records minimum changes from the next block | Upstream provides equivalent deposit and fee handling |
+| `0008-bound-onchain-sweeps` | Sweeps of at most 64 inputs and 5% in mining fees, retried with fewer inputs after a size or fee rejection; signed sweeps journaled before broadcast and rebroadcast until they confirm or a confirmed spend replaces them; deposit minimums applied by confirmation height | Upstream bounds sweep inputs and fees, reuses an uncertain sweep, and applies deposit minimums by confirmation height |
 
 `UPDATING.md` describes how the patches are regenerated and checked on a version bump.
 
@@ -85,8 +85,8 @@ Three volumes.
 | `mint_private_key` | Init | The seed every issued proof derives from |
 | `onchain/deposit.mnemonic` | The `deposit-wallet` oneshot | The deposit wallet's recovery phrase (mode 600) |
 | `onchain/deposits.sqlite` | Nutshell | The deposit wallet's BDK database, rebuildable from the phrase |
-| `onchain/deposits.sweep.sqlite` | Deposit wallet | Signed sweeps and input reservations, retained across restart and chain reorganization |
-| `onchain/deposits.minimums.sqlite` | Deposit wallet | Per-output credit minimum by confirmation height, backed up with the deposit wallet |
+| `onchain/deposits.sweep.sqlite` | Nutshell | Signed sweeps and input reservations, retained across restart and chain reorganization |
+| `onchain/deposits.minimums.sqlite` | Nutshell | Each deposit minimum and the block height it applies from; not rebuildable from the phrase |
 | `onchain/status.json` | Nutshell, every minute | Deposit wallet balance, phoenixd swap-in balance, last sweep |
 | `phoenixd-failed-sends.jsonl` | Nutshell | Payments phoenixd rejected before sending, so their melts roll back |
 | `startos/config.yaml` | Init and the actions | The operator settings this package owns |
@@ -150,7 +150,7 @@ The percentage and the minimum reserve (in sats) held back on each outgoing Ligh
 
 ### Onchain Settings
 
-The `onchain` group: on/off, the smallest onchain amount (the per-output credit minimum, the minimum mint request and the smallest withdrawal), deposit and withdrawal confirmations, the sweep threshold, the minimum daily sweep, and the daily sweep interval. The action carries a warning that deposits wait in a hot wallet. Switching it on makes Fulcrum a required dependency. Payments to this mint's own deposit addresses also settle onchain, not as internal transfers. A payout without a recorded send-response txid remains pending for manual reconciliation; the mint never guesses its identity from another payout. A confirmed payout also waits for its fee record before returning change. Idempotent.
+The `onchain` group: on/off, the smallest onchain amount (the per-output credit minimum, the minimum mint request and the smallest withdrawal), deposit and withdrawal confirmations, the sweep threshold, the minimum daily sweep, and the daily sweep interval. The action carries a warning that deposits wait in a hot wallet. Switching it on makes Fulcrum a required dependency. A deposit output earns eCash only if it meets the minimum in force at its confirmation height. A sweep takes at most 64 confirmed outputs, largest first, skips any whose own input would cost over 5% of its value, and waits while there is no fee estimate or its fee would exceed 5% of its inputs. Each signed sweep is recorded in `onchain/deposits.sweep.sqlite` before broadcast, and rebroadcast every 10 minutes while Fulcrum does not show it, until it confirms or a confirmed spend of its inputs replaces it. No other sweep starts meanwhile, unless a chain reorganization removed one of its inputs; then only its own inputs stay reserved. Payments to this mint's own deposit addresses also settle onchain, not as internal transfers. A payout without a recorded send-response txid remains pending for manual reconciliation; the mint never guesses its identity from another payout. A confirmed payout also waits for its fee record before returning change. Idempotent.
 
 ### Advanced Settings
 
