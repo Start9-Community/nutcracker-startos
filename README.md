@@ -85,7 +85,7 @@ Three volumes.
 | `mint_private_key` | Init | The seed every issued proof derives from |
 | `onchain/deposit.mnemonic` | The `deposit-wallet` oneshot | The deposit wallet's recovery phrase (mode 600) |
 | `onchain/deposits.sqlite` | Nutshell | The deposit wallet's BDK database, rebuildable from the phrase |
-| `onchain/deposits.sweep.sqlite` | Deposit wallet | Signed sweep awaiting confirmation, retained across restarts |
+| `onchain/deposits.sweep.sqlite` | Deposit wallet | Signed sweeps and input reservations, retained across restart and chain reorganization |
 | `onchain/deposits.minimums.sqlite` | Deposit wallet | Per-output credit minimum by confirmation height, backed up with the deposit wallet |
 | `onchain/status.json` | Nutshell, every minute | Deposit wallet balance, phoenixd swap-in balance, last sweep |
 | `phoenixd-failed-sends.jsonl` | Nutshell | Payments phoenixd rejected before sending, so their melts roll back |

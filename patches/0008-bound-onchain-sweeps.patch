@@ -2,26 +2,25 @@ Bound onchain deposit sweeps and preserve historical deposit minimums.
 Retire when upstream enforces equivalent sweep and receipt policies.
 
 diff --git a/cashu/payment/onchain.py b/cashu/payment/onchain.py
-index 4dbd9f4..092adf6 100644
+index 4dbd9f4..2983167 100644
 --- a/cashu/payment/onchain.py
 +++ b/cashu/payment/onchain.py
-@@ -1,6 +1,9 @@
+@@ -1,7 +1,10 @@
  from __future__ import annotations
  
  import asyncio
 +import sqlite3
+ import time
 +from bisect import bisect_right
 +from contextlib import closing
- import time
  from pathlib import Path
  from typing import Any, AsyncGenerator, Optional
-@@ -65,6 +68,15 @@ class BdkOnchainBackend:
+ 
+@@ -65,6 +68,13 @@ class BdkOnchainBackend:
          database_path = Path(
              str(config.get("database_path", f"./data/{wallet_name}.sqlite"))
          )
-+        # Record minimum changes by confirmation height so a settings change
-+        # never re-prices the wallet's historical receipts. The sidecar is in
-+        # the same backed-up volume as the deposit wallet.
++        # Each minimum starts no earlier than the next block after sync.
 +        self.database_path = database_path
 +        self._minimum_file = (
 +            database_path.with_suffix(".minimums.sqlite")
@@ -31,8 +30,16 @@ index 4dbd9f4..092adf6 100644
          database_path.parent.mkdir(parents=True, exist_ok=True)
          secret = bdk.DescriptorSecretKey(
              self.network, bdk.Mnemonic.from_string(str(mnemonic)), None
-@@ -125,8 +137,32 @@ class BdkOnchainBackend:
-         if not force and time.monotonic() - self._last_sync < self.min_sync_interval:
+@@ -122,11 +132,39 @@ class BdkOnchainBackend:
+         self._last_sync = 0.0
+ 
+     def _sync(self, force: bool = False) -> None:
+-        if not force and time.monotonic() - self._last_sync < self.min_sync_interval:
++        if (
++            not force
++            and self._last_sync != 0.0
++            and time.monotonic() - self._last_sync < self.min_sync_interval
++        ):
              return
          self._wallet.sync(self._blockchain, None)
 +        if self._minimum_file and not self._minimum_history:
@@ -64,7 +71,7 @@ index 4dbd9f4..092adf6 100644
      @staticmethod
      def _is_confirmed(
          transaction: bdk.TransactionDetails, height: int, confirmations: int
-@@ -163,7 +199,7 @@ class BdkOnchainBackend:
+@@ -163,7 +201,7 @@ class BdkOnchainBackend:
              and details.transaction
              for output in details.transaction.output()
              if output.script_pubkey.to_bytes() == target
@@ -74,7 +81,7 @@ index 4dbd9f4..092adf6 100644
  
      async def fee_quote(
 diff --git a/cashu/payment/onchain_phoenixd.py b/cashu/payment/onchain_phoenixd.py
-index 6ba4244..c6a6fc7 100644
+index 6ba4244..5f582ba 100644
 --- a/cashu/payment/onchain_phoenixd.py
 +++ b/cashu/payment/onchain_phoenixd.py
 @@ -5,7 +5,9 @@ import json
@@ -87,7 +94,7 @@ index 6ba4244..c6a6fc7 100644
  from pathlib import Path
  from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional
  
-@@ -29,6 +31,12 @@ SHARED_WALLET_KEYS = (
+@@ -29,9 +31,19 @@ SHARED_WALLET_KEYS = (
      "validate_domain",
  )
  
@@ -100,26 +107,29 @@ index 6ba4244..c6a6fc7 100644
  TXID_PATTERN = re.compile(r"^[0-9a-f]{64}$")
  
  
-@@ -93,11 +101,18 @@ class PhoenixdOnchainBackend:
++def _outpoint_id(outpoint: bdk.OutPoint) -> tuple[str, int]:
++    return outpoint.txid, outpoint.vout
++
++
+ class SendFailed(Exception):
+     """phoenixd answered and the splice-out was not created."""
+ 
+@@ -93,11 +105,14 @@ class PhoenixdOnchainBackend:
              inherited = {k: config[k] for k in SHARED_WALLET_KEYS if k in config}
              inherited.setdefault("network", "bitcoin")
              self.deposits = BdkOnchainBackend(unit, {**inherited, **deposit_config})
 +            self._sweep_db = self.deposits.database_path.with_suffix(".sweep.sqlite")
-+            with closing(sqlite3.connect(self._sweep_db)) as db, db:
-+                db.execute("CREATE TABLE IF NOT EXISTS pending ("
-+                           "id INTEGER PRIMARY KEY CHECK(id = 1), txid TEXT NOT NULL, "
-+                           "raw BLOB NOT NULL, attempted INTEGER NOT NULL)")
++            self._init_sweep_db()
          self.sweep_threshold = int(config.get("sweep_threshold", 500_000))
          self.sweep_max_age = int(config.get("sweep_max_age", 86_400))
          self.sweep_min = int(config.get("sweep_min", 50_000))
          self.sweep_fee_target = int(config.get("sweep_fee_target", 144))
          self.poll_interval = float(config.get("poll_interval", 60))
-+        self._batch_limit = SWEEP_MAX_INPUTS
-+        self._batch_offset = 0
++        self._reset_sweep_batch()
          status_file = config.get("status_file")
          self.status_file = Path(str(status_file)) if status_file else None
          self.last_sweep: Optional[dict[str, Any]] = None
-@@ -149,20 +164,67 @@ class PhoenixdOnchainBackend:
+@@ -149,28 +164,112 @@ class PhoenixdOnchainBackend:
          self.validate_address(address)
          return address
  
@@ -137,76 +147,121 @@ index 6ba4244..c6a6fc7 100644
 -            and utxo.outpoint.txid in heights
 -            and height - heights[utxo.outpoint.txid] + 1 >= self.confirmations
 -        ]
++    def _reset_sweep_batch(self) -> None:
++        self._batch_limit = SWEEP_MAX_INPUTS
++        self._batch_offset = 0
++
 +    def _retry_smaller_batch(self, count: int) -> None:
 +        self._batch_limit = max(1, count // 2)
 +        if count == 1:
 +            self._batch_offset += 1
 +
-+    def _pending_sweep(self):
-+        with closing(sqlite3.connect(self._sweep_db)) as db:
-+            return db.execute("SELECT txid, raw, attempted FROM pending WHERE id=1").fetchone()
-+
-+    def _remember_sweep(self, transaction, now: float) -> None:
++    def _init_sweep_db(self) -> None:
 +        with closing(sqlite3.connect(self._sweep_db)) as db, db:
-+            db.execute("INSERT OR REPLACE INTO pending VALUES (1, ?, ?, ?)",
++            db.execute(
++                "CREATE TABLE IF NOT EXISTS pending (txid TEXT PRIMARY KEY NOT NULL, "
++                "raw BLOB NOT NULL, attempted INTEGER NOT NULL)"
++            )
++
++    def _pending_sweeps(self) -> list[tuple[str, bytes, int]]:
++        with closing(sqlite3.connect(self._sweep_db)) as db:
++            return db.execute(
++                "SELECT txid, raw, attempted FROM pending ORDER BY attempted, txid"
++            ).fetchall()
++
++    def _remember_sweep(self, transaction: bdk.Transaction, now: float) -> None:
++        with closing(sqlite3.connect(self._sweep_db)) as db, db:
++            db.execute("INSERT OR REPLACE INTO pending VALUES (?, ?, ?)",
 +                       (transaction.txid(), bytes(transaction.serialize()), int(now)))
 +
-+    def _forget_sweep(self) -> None:
++    def _forget_sweep(self, txid: str) -> None:
 +        with closing(sqlite3.connect(self._sweep_db)) as db, db:
-+            db.execute("DELETE FROM pending WHERE id=1")
++            db.execute("DELETE FROM pending WHERE txid = ?", (txid,))
 +
-+    async def _broadcast_sweep(self, deposits, transaction, count: int, now: float) -> None:
-+        # Persist the signed transaction before the network call. A lost reply
-+        # or a restart must never turn a delayed index update into a second spend.
++    async def _broadcast_sweep(
++        self, deposits: BdkOnchainBackend, transaction: bdk.Transaction, count: int, now: float
++    ) -> None:
++        # An uncertain broadcast reserves its inputs across restarts.
 +        self._remember_sweep(transaction, now)
 +        try:
 +            await asyncio.to_thread(deposits._blockchain.broadcast, transaction)
 +        except Exception as exc:
-+            # Only these explicit node policy responses justify changing inputs.
 +            rejection = str(exc).lower()
 +            if any(reason in rejection for reason in (
 +                "tx-size", "transaction too large", "tx oversize", "min relay fee not met",
 +                "mempool min fee not met", "too-long-mempool-chain", "dust",
 +            )):
-+                self._forget_sweep()
++                self._forget_sweep(transaction.txid())
 +                self._retry_smaller_batch(count)
 +            raise
++        self._reset_sweep_batch()
 +
-+    async def _waiting_for_sweep(self, deposits, transactions, now: float) -> bool:
-+        pending = self._pending_sweep()
-+        if pending is None:
-+            return False
-+        txid, raw, attempted = pending
-+        for tx in transactions:
-+            if tx.txid == txid:
++    @staticmethod
++    def _input_outpoints(transaction: bdk.Transaction) -> set[tuple[str, int]]:
++        return {_outpoint_id(txin.previous_output) for txin in transaction.input()}
++
++    async def _sweep_reservations(
++        self,
++        deposits: BdkOnchainBackend,
++        transactions: list[bdk.TransactionDetails],
++        confirmed: dict[str, int],
++        now: float,
++    ) -> Optional[set[tuple[str, int]]]:
++        """Reserved outpoints, or None while another sweep awaits confirmation or retry."""
++        reserved: set[tuple[str, int]] = set()
++        pending = self._pending_sweeps()
++        if not pending:
++            return reserved
++        indexed = {tx.txid: tx for tx in transactions}
++        spent: Optional[set[tuple[str, int]]] = None
++        retry: Optional[tuple[bdk.Transaction, int]] = None
++        for txid, raw, attempted in pending:
++            tx = indexed.get(txid)
++            if tx is not None:
 +                if tx.confirmation_time is None:
-+                    return True
-+                self._forget_sweep()
-+                return False
-+        if now - attempted < SWEEP_REBROADCAST_SECONDS:
-+            return True
++                    return None
++                self._forget_sweep(txid)
++                continue
++            if now - attempted < SWEEP_REBROADCAST_SECONDS:
++                return None
 +
-+        transaction = bdk.Transaction(list(raw))
-+        inputs = {(i.previous_output.txid, i.previous_output.vout) for i in transaction.input()}
-+        # A manual recovery spend can supersede a previously recorded sweep.
-+        history = await asyncio.to_thread(deposits._wallet.list_transactions, True)
-+        for tx in history:
-+            if tx.sent and tx.confirmation_time is not None and tx.transaction:
-+                if any((i.previous_output.txid, i.previous_output.vout) in inputs
-+                       for i in tx.transaction.input()):
-+                    self._forget_sweep()
-+                    return False
-+        await self._broadcast_sweep(deposits, transaction, len(inputs), now)
-+        return True
++            transaction = bdk.Transaction(list(raw))
++            inputs = self._input_outpoints(transaction)
++            if spent is None:
++                history = await asyncio.to_thread(deposits._wallet.list_transactions, True)
++                spent = {
++                    outpoint
++                    for tx in history
++                    if tx.sent and tx.confirmation_time is not None and tx.transaction
++                    for outpoint in self._input_outpoints(tx.transaction)
++                }
++            if inputs & spent:
++                self._forget_sweep(txid)
++            elif all(parent in confirmed for parent, _ in inputs):
++                if retry is None:
++                    retry = (transaction, len(inputs))
++            else:
++                # Suspended sweeps retain their input reservations.
++                reserved.update(inputs)
++        if retry is not None:
++            transaction, count = retry
++            await self._broadcast_sweep(deposits, transaction, count, now)
++            return None
++        return reserved
  
      async def maybe_sweep(self, now: Optional[float] = None) -> Optional[str]:
          """Sweep confirmed deposits into phoenixd when the threshold or age rule fires.
-@@ -181,48 +243,76 @@ class PhoenixdOnchainBackend:
-             await asyncio.to_thread(deposits._sync, True)
-             height = await asyncio.to_thread(deposits._blockchain.get_height)
+ 
+-        Sweeps when the confirmed deposit balance reaches ``sweep_threshold``, or
+-        when it is at least ``sweep_min`` and its oldest coin has waited
+-        ``sweep_max_age`` seconds. Waits while an earlier sweep is unconfirmed.
+-        Returns the sweep txid, or None if nothing was swept.
++        Returns the new sweep txid, or None when no new batch broadcasts.
+         """
+         deposits = self.deposits
+         if deposits is None:
+@@ -183,46 +282,75 @@ class PhoenixdOnchainBackend:
              transactions = await asyncio.to_thread(wallet.list_transactions, False)
-+            if await self._waiting_for_sweep(deposits, transactions, now):
-+                return None
              if any(tx.sent > 0 and tx.confirmation_time is None for tx in transactions):
                  return None
 -            utxos = await asyncio.to_thread(self._confirmed_utxos, wallet, height)
@@ -214,17 +269,22 @@ index 6ba4244..c6a6fc7 100644
 -            times = {
 -                tx.txid: tx.confirmation_time.timestamp
 -                for tx in transactions
+-                if tx.confirmation_time is not None
 +            confirmed = {
-+                tx.txid: tx.confirmation_time for tx in transactions
-                 if tx.confirmation_time is not None
-+                and height - tx.confirmation_time.height + 1 >= deposits.confirmations
++                tx.txid: block.timestamp for tx in transactions
++                if (block := tx.confirmation_time) is not None
++                and deposits._is_confirmed(tx, height, deposits.confirmations)
              }
 -            oldest = min((times[u.outpoint.txid] for u in utxos), default=now)
 -            due = total >= self.sweep_threshold or (
 -                total >= self.sweep_min and now - oldest >= self.sweep_max_age
++            reserved = await self._sweep_reservations(deposits, transactions, confirmed, now)
++            if reserved is None:
++                return None
 +            utxos = [
 +                u for u in await asyncio.to_thread(wallet.list_unspent)
 +                if not u.is_spent and u.outpoint.txid in confirmed
++                and _outpoint_id(u.outpoint) not in reserved
 +            ]
 +            if not utxos:
 +                return None
@@ -236,13 +296,13 @@ index 6ba4244..c6a6fc7 100644
 +            eligible = sorted(
 +                (u for u in utxos if SWEEP_INPUT_VBYTES * fee_rate * 100
 +                 <= u.txout.value * SWEEP_MAX_FEE_PERCENT),
-+                key=lambda u: (-u.txout.value, u.outpoint.txid, u.outpoint.vout),
++                key=lambda u: (-u.txout.value, _outpoint_id(u.outpoint)),
              )
 -            if not due:
 +            if not eligible:
 +                return None
 +            eligible_total = sum(u.txout.value for u in eligible)
-+            oldest = min(confirmed[u.outpoint.txid].timestamp for u in eligible)
++            oldest = min(confirmed[u.outpoint.txid] for u in eligible)
 +            if eligible_total < self.sweep_threshold and (
 +                eligible_total < self.sweep_min or now - oldest < self.sweep_max_age
 +            ):
@@ -274,16 +334,16 @@ index 6ba4244..c6a6fc7 100644
 +                raise
 +            fee = result.transaction_details.fee
 +            if fee is None or fee <= 0 or fee * 100 > total * SWEEP_MAX_FEE_PERCENT:
++                # Larger batches can share the fixed transaction overhead.
++                self._reset_sweep_batch()
 +                return None
              if not await asyncio.to_thread(wallet.sign, result.psbt, None):
                  raise RuntimeError("could not sign deposit sweep")
              transaction = result.psbt.extract_tx()
 -            await asyncio.to_thread(deposits._blockchain.broadcast, transaction)
 +            await self._broadcast_sweep(deposits, transaction, len(selected), now)
-+            self._batch_limit = SWEEP_MAX_INPUTS
-+            self._batch_offset = 0
              txid = transaction.txid()
-             # Sync right away so the swept coins stop counting as deposits.
+-            # Sync right away so the swept coins stop counting as deposits.
              await asyncio.to_thread(deposits._sync, True)
 -        fee = result.transaction_details.fee or 0
          self.last_sweep = {
