@@ -1,0 +1,297 @@
+Bound onchain deposit sweeps and preserve historical deposit minimums.
+Retire when upstream enforces equivalent sweep and receipt policies.
+
+diff --git a/cashu/payment/onchain.py b/cashu/payment/onchain.py
+index 4dbd9f4..092adf6 100644
+--- a/cashu/payment/onchain.py
++++ b/cashu/payment/onchain.py
+@@ -1,6 +1,9 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import sqlite3
++from bisect import bisect_right
++from contextlib import closing
+ import time
+ from pathlib import Path
+ from typing import Any, AsyncGenerator, Optional
+@@ -65,6 +68,15 @@ class BdkOnchainBackend:
+         database_path = Path(
+             str(config.get("database_path", f"./data/{wallet_name}.sqlite"))
+         )
++        # Record minimum changes by confirmation height so a settings change
++        # never re-prices the wallet's historical receipts. The sidecar is in
++        # the same backed-up volume as the deposit wallet.
++        self.database_path = database_path
++        self._minimum_file = (
++            database_path.with_suffix(".minimums.sqlite")
++            if config.get("track_deposit_minimum") else None
++        )
++        self._minimum_history: list[tuple[int, int]] = []
+         database_path.parent.mkdir(parents=True, exist_ok=True)
+         secret = bdk.DescriptorSecretKey(
+             self.network, bdk.Mnemonic.from_string(str(mnemonic)), None
+@@ -125,8 +137,32 @@ class BdkOnchainBackend:
+         if not force and time.monotonic() - self._last_sync < self.min_sync_interval:
+             return
+         self._wallet.sync(self._blockchain, None)
++        if self._minimum_file and not self._minimum_history:
++            self._load_minimum_history(self._blockchain.get_height())
+         self._last_sync = time.monotonic()
+ 
++    def _load_minimum_history(self, tip: int) -> None:
++        with closing(sqlite3.connect(self._minimum_file)) as db, db:
++            db.execute("BEGIN IMMEDIATE")
++            db.execute("CREATE TABLE IF NOT EXISTS minimums "
++                       "(height INTEGER PRIMARY KEY, sats INTEGER NOT NULL)")
++            db.execute("INSERT OR IGNORE INTO minimums VALUES (0, 1)")
++            history = db.execute("SELECT height, sats FROM minimums ORDER BY height").fetchall()
++            last_height, last_minimum = history[-1]
++            if self.min_amount != last_minimum:
++                height = max(tip + 1, last_height)
++                db.execute("INSERT OR REPLACE INTO minimums VALUES (?, ?)", (height, self.min_amount))
++                if height == last_height:
++                    history.pop()
++                history.append((height, self.min_amount))
++        self._minimum_history = history
++
++    def _minimum_at(self, height: int) -> int:
++        if not self._minimum_history:
++            return self.min_amount
++        index = bisect_right(self._minimum_history, (height, float("inf"))) - 1
++        return self._minimum_history[index][1]
++
+     @staticmethod
+     def _is_confirmed(
+         transaction: bdk.TransactionDetails, height: int, confirmations: int
+@@ -163,7 +199,7 @@ class BdkOnchainBackend:
+             and details.transaction
+             for output in details.transaction.output()
+             if output.script_pubkey.to_bytes() == target
+-            and output.value >= self.min_amount
++            and output.value >= self._minimum_at(details.confirmation_time.height)
+         )
+ 
+     async def fee_quote(
+diff --git a/cashu/payment/onchain_phoenixd.py b/cashu/payment/onchain_phoenixd.py
+index 6ba4244..c6a6fc7 100644
+--- a/cashu/payment/onchain_phoenixd.py
++++ b/cashu/payment/onchain_phoenixd.py
+@@ -5,7 +5,9 @@ import json
+ import math
+ import os
+ import re
++import sqlite3
+ import time
++from contextlib import closing
+ from pathlib import Path
+ from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional
+ 
+@@ -29,6 +31,12 @@ SHARED_WALLET_KEYS = (
+     "validate_domain",
+ )
+ 
++# The nested wallet uses BIP84 (native P2WPKH) inputs.
++SWEEP_MAX_INPUTS = 64
++SWEEP_INPUT_VBYTES = 69
++SWEEP_MAX_FEE_PERCENT = 5
++SWEEP_REBROADCAST_SECONDS = 600
++
+ TXID_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+ 
+ 
+@@ -93,11 +101,18 @@ class PhoenixdOnchainBackend:
+             inherited = {k: config[k] for k in SHARED_WALLET_KEYS if k in config}
+             inherited.setdefault("network", "bitcoin")
+             self.deposits = BdkOnchainBackend(unit, {**inherited, **deposit_config})
++            self._sweep_db = self.deposits.database_path.with_suffix(".sweep.sqlite")
++            with closing(sqlite3.connect(self._sweep_db)) as db, db:
++                db.execute("CREATE TABLE IF NOT EXISTS pending ("
++                           "id INTEGER PRIMARY KEY CHECK(id = 1), txid TEXT NOT NULL, "
++                           "raw BLOB NOT NULL, attempted INTEGER NOT NULL)")
+         self.sweep_threshold = int(config.get("sweep_threshold", 500_000))
+         self.sweep_max_age = int(config.get("sweep_max_age", 86_400))
+         self.sweep_min = int(config.get("sweep_min", 50_000))
+         self.sweep_fee_target = int(config.get("sweep_fee_target", 144))
+         self.poll_interval = float(config.get("poll_interval", 60))
++        self._batch_limit = SWEEP_MAX_INPUTS
++        self._batch_offset = 0
+         status_file = config.get("status_file")
+         self.status_file = Path(str(status_file)) if status_file else None
+         self.last_sweep: Optional[dict[str, Any]] = None
+@@ -149,20 +164,67 @@ class PhoenixdOnchainBackend:
+         self.validate_address(address)
+         return address
+ 
+-    def _confirmed_utxos(self, wallet: Any, height: int) -> list[Any]:
+-        """Unspent deposit outputs with at least ``confirmations`` confirmations."""
+-        heights = {
+-            tx.txid: tx.confirmation_time.height
+-            for tx in wallet.list_transactions(False)
+-            if tx.confirmation_time is not None
+-        }
+-        return [
+-            utxo
+-            for utxo in wallet.list_unspent()
+-            if not utxo.is_spent
+-            and utxo.outpoint.txid in heights
+-            and height - heights[utxo.outpoint.txid] + 1 >= self.confirmations
+-        ]
++    def _retry_smaller_batch(self, count: int) -> None:
++        self._batch_limit = max(1, count // 2)
++        if count == 1:
++            self._batch_offset += 1
++
++    def _pending_sweep(self):
++        with closing(sqlite3.connect(self._sweep_db)) as db:
++            return db.execute("SELECT txid, raw, attempted FROM pending WHERE id=1").fetchone()
++
++    def _remember_sweep(self, transaction, now: float) -> None:
++        with closing(sqlite3.connect(self._sweep_db)) as db, db:
++            db.execute("INSERT OR REPLACE INTO pending VALUES (1, ?, ?, ?)",
++                       (transaction.txid(), bytes(transaction.serialize()), int(now)))
++
++    def _forget_sweep(self) -> None:
++        with closing(sqlite3.connect(self._sweep_db)) as db, db:
++            db.execute("DELETE FROM pending WHERE id=1")
++
++    async def _broadcast_sweep(self, deposits, transaction, count: int, now: float) -> None:
++        # Persist the signed transaction before the network call. A lost reply
++        # or a restart must never turn a delayed index update into a second spend.
++        self._remember_sweep(transaction, now)
++        try:
++            await asyncio.to_thread(deposits._blockchain.broadcast, transaction)
++        except Exception as exc:
++            # Only these explicit node policy responses justify changing inputs.
++            rejection = str(exc).lower()
++            if any(reason in rejection for reason in (
++                "tx-size", "transaction too large", "tx oversize", "min relay fee not met",
++                "mempool min fee not met", "too-long-mempool-chain", "dust",
++            )):
++                self._forget_sweep()
++                self._retry_smaller_batch(count)
++            raise
++
++    async def _waiting_for_sweep(self, deposits, transactions, now: float) -> bool:
++        pending = self._pending_sweep()
++        if pending is None:
++            return False
++        txid, raw, attempted = pending
++        for tx in transactions:
++            if tx.txid == txid:
++                if tx.confirmation_time is None:
++                    return True
++                self._forget_sweep()
++                return False
++        if now - attempted < SWEEP_REBROADCAST_SECONDS:
++            return True
++
++        transaction = bdk.Transaction(list(raw))
++        inputs = {(i.previous_output.txid, i.previous_output.vout) for i in transaction.input()}
++        # A manual recovery spend can supersede a previously recorded sweep.
++        history = await asyncio.to_thread(deposits._wallet.list_transactions, True)
++        for tx in history:
++            if tx.sent and tx.confirmation_time is not None and tx.transaction:
++                if any((i.previous_output.txid, i.previous_output.vout) in inputs
++                       for i in tx.transaction.input()):
++                    self._forget_sweep()
++                    return False
++        await self._broadcast_sweep(deposits, transaction, len(inputs), now)
++        return True
+ 
+     async def maybe_sweep(self, now: Optional[float] = None) -> Optional[str]:
+         """Sweep confirmed deposits into phoenixd when the threshold or age rule fires.
+@@ -181,48 +243,76 @@ class PhoenixdOnchainBackend:
+             await asyncio.to_thread(deposits._sync, True)
+             height = await asyncio.to_thread(deposits._blockchain.get_height)
+             transactions = await asyncio.to_thread(wallet.list_transactions, False)
++            if await self._waiting_for_sweep(deposits, transactions, now):
++                return None
+             if any(tx.sent > 0 and tx.confirmation_time is None for tx in transactions):
+                 return None
+-            utxos = await asyncio.to_thread(self._confirmed_utxos, wallet, height)
+-            total = sum(int(u.txout.value) for u in utxos)
+-            times = {
+-                tx.txid: tx.confirmation_time.timestamp
+-                for tx in transactions
++            confirmed = {
++                tx.txid: tx.confirmation_time for tx in transactions
+                 if tx.confirmation_time is not None
++                and height - tx.confirmation_time.height + 1 >= deposits.confirmations
+             }
+-            oldest = min((times[u.outpoint.txid] for u in utxos), default=now)
+-            due = total >= self.sweep_threshold or (
+-                total >= self.sweep_min and now - oldest >= self.sweep_max_age
++            utxos = [
++                u for u in await asyncio.to_thread(wallet.list_unspent)
++                if not u.is_spent and u.outpoint.txid in confirmed
++            ]
++            if not utxos:
++                return None
++            rate = await self.chain.fee_rate(self.sweep_fee_target)
++            if rate is None or not math.isfinite(rate) or rate <= 0:
++                return None
++            fee_rate = max(self.min_fee_rate, math.ceil(rate))
++            # Exclude inputs whose own spending cost exceeds the budget.
++            eligible = sorted(
++                (u for u in utxos if SWEEP_INPUT_VBYTES * fee_rate * 100
++                 <= u.txout.value * SWEEP_MAX_FEE_PERCENT),
++                key=lambda u: (-u.txout.value, u.outpoint.txid, u.outpoint.vout),
+             )
+-            if not due:
++            if not eligible:
++                return None
++            eligible_total = sum(u.txout.value for u in eligible)
++            oldest = min(confirmed[u.outpoint.txid].timestamp for u in eligible)
++            if eligible_total < self.sweep_threshold and (
++                eligible_total < self.sweep_min or now - oldest < self.sweep_max_age
++            ):
+                 return None
+ 
++            start = self._batch_offset % len(eligible)
++            selected = [eligible[(start + i) % len(eligible)]
++                        for i in range(min(self._batch_limit, len(eligible)))]
++            total = sum(u.txout.value for u in selected)
+             destination = await self._swap_in_address()
+-            rate = await self.chain.fee_rate(self.sweep_fee_target)
+-            fee_rate = float(max(self.min_fee_rate, math.ceil(rate or 0)))
+             script = bdk.Address(destination, self.network).script_pubkey()
+             builder = (
+                 bdk.TxBuilder()
+-                .add_utxos([u.outpoint for u in utxos])
++                .add_utxos([u.outpoint for u in selected])
+                 .manually_selected_only()
+                 .drain_to(script)
+-                .fee_rate(fee_rate)
++                .fee_rate(float(fee_rate))
+                 .enable_rbf()
+             )
+-            result = await asyncio.to_thread(builder.finish, wallet)
++            try:
++                result = await asyncio.to_thread(builder.finish, wallet)
++            except Exception:
++                self._retry_smaller_batch(len(selected))
++                raise
++            fee = result.transaction_details.fee
++            if fee is None or fee <= 0 or fee * 100 > total * SWEEP_MAX_FEE_PERCENT:
++                return None
+             if not await asyncio.to_thread(wallet.sign, result.psbt, None):
+                 raise RuntimeError("could not sign deposit sweep")
+             transaction = result.psbt.extract_tx()
+-            await asyncio.to_thread(deposits._blockchain.broadcast, transaction)
++            await self._broadcast_sweep(deposits, transaction, len(selected), now)
++            self._batch_limit = SWEEP_MAX_INPUTS
++            self._batch_offset = 0
+             txid = transaction.txid()
+             # Sync right away so the swept coins stop counting as deposits.
+             await asyncio.to_thread(deposits._sync, True)
+-        fee = result.transaction_details.fee or 0
+         self.last_sweep = {
+             "txid": txid,
+             "amount_sat": total - fee,
+             "fee_sat": fee,
+-            "inputs": len(utxos),
++            "inputs": len(selected),
+             "address": destination,
+             "time": int(now),
+         }

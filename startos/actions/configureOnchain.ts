@@ -51,7 +51,7 @@ const inputSpec = InputSpec.of({
   }),
   min_amount: sats(
     'Smallest Onchain Amount',
-    'The least Nutcracker mints from deposits at a time, and the smallest withdrawal it pays.',
+    'Minimum per newly confirmed deposit output, mint request, and withdrawal. Smaller new outputs receive no eCash credit.',
     10_000,
   ),
   deposit_confirmations: blocks(
