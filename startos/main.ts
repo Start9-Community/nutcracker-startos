@@ -90,7 +90,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
   }
 
   const dataVolume = sdk.Mounts.of().mountVolume({
-    volumeId: 'main',
+    volume: sdk.volumes.main,
     subpath: null,
     mountpoint: '/data',
     readonly: false,
@@ -201,7 +201,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
 
   // Skipped until Set Admin Password has run; the task says so.
   const statsMount = {
-    volumeId: 'stats',
+    volume: sdk.volumes.stats,
     subpath: null,
     mountpoint: '/stats',
   } as const
@@ -214,7 +214,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
             sdk.Mounts.of()
               // SQLite may create WAL sidecars even on a read-only connection.
               .mountVolume({
-                volumeId: 'main',
+                volume: sdk.volumes.main,
                 subpath: mintDatabaseDir,
                 mountpoint: '/ledger',
                 readonly: false,
