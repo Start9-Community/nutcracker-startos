@@ -86,7 +86,7 @@ const dict = {
   'Onchain Deposits and Withdrawals': 69,
   'Let wallets deposit bitcoin to an onchain address and withdraw to one. Requires Fulcrum.': 70,
   'Smallest Onchain Amount': 71,
-  'The least Nutcracker mints from deposits at a time, and the smallest withdrawal it pays.': 72,
+  'Minimum per newly confirmed deposit output, mint request, and withdrawal. Smaller new outputs receive no eCash credit.': 72,
   'Deposit Confirmations': 73,
   'Confirmations a deposit needs before its sats can be minted.': 74,
   'Withdrawal Confirmations': 75,

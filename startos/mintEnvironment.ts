@@ -48,6 +48,8 @@ export const buildOnchainBackend = (
   status_file: ONCHAIN_STATUS_FILE,
   deposit_wallet: {
     mnemonic_file: DEPOSIT_MNEMONIC_FILE,
+    min_amount: onchain.min_amount,
+    track_deposit_minimum: true,
     database_path: `${ONCHAIN_DIR}/deposits.sqlite`,
     confirmations: onchain.deposit_confirmations,
     min_sync_interval: 60,

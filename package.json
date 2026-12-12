@@ -1,7 +1,7 @@
 {
   "name": "nutcracker-startos",
   "dependencies": {
-    "@start9labs/start-sdk": "4.1.0",
+    "@start9labs/start-sdk": "5.0.1",
     "phoenixd-startos": "github:Start9-Community/phoenixd-startos#next"
   },
   "overrides": {
