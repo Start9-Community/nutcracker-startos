@@ -1,0 +1,430 @@
+Subject: [PATCH] LNbits Lightning backend (LNbitsWallet), restored for one LNbits wallet
+
+Retires when: an upstream Nutshell release includes an LNbits backend again (upstream removed it in cashubtc/nutshell#1110) that verifies the received amount before issuance and reserves LNbits' own routing-fee ceiling.
+Applies after patches 0001 through 0008. Written against Nutshell 0.22.1's backend interface; LNbits 1.7 API.
+
+diff --git a/cashu/core/settings.py b/cashu/core/settings.py
+--- a/cashu/core/settings.py	2026-12-20 21:20:33
++++ b/cashu/core/settings.py	2026-12-20 21:27:35
+@@ -347,6 +347,11 @@
+     mint_phoenixd_api_password: Optional[str] = Field(default=None)
+ 
+ 
++class LNbitsFundingSource(MintSettings):
++    mint_lnbits_endpoint: Optional[str] = Field(default=None)
++    mint_lnbits_key: Optional[str] = Field(default=None)
++
++
+ class AuthSettings(MintSettings):
+     mint_auth_database: str = Field(default="data/mint")
+     mint_auth_private_key: Optional[str] = Field(default=None)
+@@ -386,6 +391,7 @@
+     LndRestFundingSource,
+     CLNRestFundingSource,
+     PhoenixdFundingSource,
++    LNbitsFundingSource,
+     FakeWalletSettings,
+     MintLimits,
+     MintBackends,
+diff --git a/cashu/lightning/__init__.py b/cashu/lightning/__init__.py
+--- a/cashu/lightning/__init__.py	2026-12-20 21:20:33
++++ b/cashu/lightning/__init__.py	2026-12-20 21:27:35
+@@ -3,6 +3,7 @@
+ from .clnrest import CLNRestWallet  # noqa: F401
+ from .fake import FakeWallet  # noqa: F401
+ from .lnd_grpc.lnd_grpc import LndRPCWallet  # noqa: F401
++from .lnbits import LNbitsWallet  # noqa: F401
+ from .lndrest import LndRestWallet  # noqa: F401
+ from .phoenixd import PhoenixdWallet  # noqa: F401
+ from .sparkl2 import SparkL2Wallet  # noqa: F401
+diff --git a/cashu/lightning/lnbits.py b/cashu/lightning/lnbits.py
+--- a/cashu/lightning/lnbits.py	1970-01-01 01:00:00
++++ b/cashu/lightning/lnbits.py	2026-12-20 21:27:07
+@@ -0,0 +1,374 @@
++import json
++import math
++import os
++import time
++from typing import AsyncGenerator, Optional
++
++import bolt11 as bolt11lib
++import httpx
++from loguru import logger
++
++from ..core.base import Amount, MeltQuote, Unit
++from ..core.errors import AmountlessInvoiceNotSupportedError, QuoteExpiredError
++from ..core.models import PostMeltQuoteRequest
++from ..core.settings import settings
++from .base import (
++    InvoiceResponse,
++    LightningBackend,
++    PaymentQuoteResponse,
++    PaymentResponse,
++    PaymentResult,
++    PaymentStatus,
++    PaymentStatusResult,
++    StatusResponse,
++)
++
++# LNbits keeps no record of a payment it refused before sending (balance or
++# fee-reserve checks), so its status lookup answers 404 and Nutshell would keep
++# the melt PENDING with the user's proofs locked. Refusals that provably sent
++# nothing are remembered here so the status check can answer FAILED.
++LNBITS_FAILED_SENDS_FILE = os.environ.get(
++    "MINT_LNBITS_FAILED_SENDS_FILE",
++    os.path.join(settings.cashu_dir, "lnbits-failed-sends.jsonl"),
++)
++
++
++class LNbitsWallet(LightningBackend):
++    """One LNbits wallet as the SAT backend for the Nutshell mint.
++
++    The mint holds that wallet's admin key: LNbits pays invoices (melts) only
++    for the admin key, and the key reaches no other wallet on the instance.
++
++    Config (.env):
++        MINT_BACKEND_BOLT11_SAT=LNbitsWallet
++        MINT_LNBITS_ENDPOINT=http://lnbits:5000
++        MINT_LNBITS_KEY=<the wallet's admin key>
++
++    Endpoints used (LNbits 1.7):
++        GET  /api/v1/wallet                       -> {id, name, balance (msat)}
++        POST /api/v1/payments {out: false, ...}   -> Payment (invoice)
++        POST /api/v1/payments {out: true, ...}    -> Payment (outgoing)
++        GET  /api/v1/payments/{payment_hash}      -> {paid, status, preimage, details}
++        GET  /api/v1/payments/fee-reserve         -> {fee_reserve (msat)}
++
++    checking_id convention: the bolt11 payment hash, for incoming and outgoing.
++    There is no incoming payment stream: LNbits 1.7 only streams wallet events
++    with the key in the URL, so wallets poll and the mint checks on each poll.
++    """
++
++    supported_units = {Unit.sat}
++    supports_description: bool = True
++    supports_incoming_payment_stream: bool = False
++    unit = Unit.sat
++
++    def __init__(self, unit: Unit = Unit.sat, **kwargs):
++        self.assert_unit_supported(unit)
++        self.unit = unit
++        endpoint = settings.mint_lnbits_endpoint
++        key = settings.mint_lnbits_key
++        assert endpoint, "MINT_LNBITS_ENDPOINT not set"
++        assert key, "MINT_LNBITS_KEY not set"
++        self.endpoint = endpoint.rstrip("/")
++        self.client = httpx.AsyncClient(headers={"X-Api-Key": key}, timeout=40)
++        self._failed_sends: set = set()
++        self._load_failed_sends()
++
++    # ------------------------------------------------ definitive send failures
++    def _load_failed_sends(self) -> None:
++        try:
++            with open(LNBITS_FAILED_SENDS_FILE) as fh:
++                for line in fh:
++                    try:
++                        cid = json.loads(line).get("checking_id")
++                    except ValueError:
++                        continue
++                    if cid:
++                        self._failed_sends.add(cid.lower())
++        except FileNotFoundError:
++            pass
++        except Exception as exc:
++            logger.warning(f"LNbitsWallet: could not read failed-sends file: {exc}")
++
++    def _record_failed_send(self, payment_hash: str, quote_id: str, error: str) -> None:
++        self._failed_sends.add(payment_hash.lower())
++        try:
++            with open(LNBITS_FAILED_SENDS_FILE, "a") as fh:
++                fh.write(
++                    json.dumps(
++                        {
++                            "checking_id": payment_hash.lower(),
++                            "quote": quote_id,
++                            "error": error[:300],
++                            "ts": int(time.time()),
++                        }
++                    )
++                    + "\n"
++                )
++        except Exception as exc:
++            logger.error(f"LNbitsWallet: could not persist failed send: {exc}")
++
++    def _failed_before_sending(
++        self, payment_hash: str, quote: MeltQuote, error: str
++    ) -> PaymentResponse:
++        logger.error(f"LNbitsWallet pay_invoice refused before sending: {error}")
++        self._record_failed_send(payment_hash, quote.quote, error)
++        return PaymentResponse(
++            result=PaymentResult.FAILED, checking_id=payment_hash, error_message=error
++        )
++
++    # ------------------------------------------------------------------ status
++    def validate_payment_request(self, request: str) -> int:
++        invoice = bolt11lib.decode(request)
++        if not invoice.amount_msat:
++            raise AmountlessInvoiceNotSupportedError("invoice has no amount.")
++        if invoice.has_expired():
++            raise QuoteExpiredError("invoice expired")
++        return invoice.expiry_time
++
++    async def status(self) -> StatusResponse:
++        try:
++            r = await self.client.get(f"{self.endpoint}/api/v1/wallet", timeout=15)
++            r.raise_for_status()
++            balance_msat = int(r.json()["balance"])
++        except Exception as exc:
++            return StatusResponse(
++                error_message=f"LNbits API error: {exc}", balance=Amount(self.unit, 0)
++            )
++        return StatusResponse(balance=Amount(Unit.sat, balance_msat // 1000))
++
++    async def _lookup(self, payment_hash: str) -> Optional[dict]:
++        """The wallet's own record for this hash: None when LNbits has none."""
++        r = await self.client.get(f"{self.endpoint}/api/v1/payments/{payment_hash}")
++        if r.status_code == 404:
++            return None
++        r.raise_for_status()
++        data = r.json()
++        details = data.get("details")
++        if not isinstance(details, dict) or details.get("payment_hash") != payment_hash:
++            # Without details the key does not own this payment.
++            raise ValueError("LNbits returned no payment details for this wallet")
++        return data
++
++    async def _fee_reserve_msat(self, amount_msat: int, request: str) -> int:
++        """What LNbits itself reserves for (and lets the node spend on) routing."""
++        r = await self.client.get(
++            f"{self.endpoint}/api/v1/payments/fee-reserve",
++            params={"invoice": request},
++            timeout=15,
++        )
++        r.raise_for_status()
++        reserve = r.json().get("fee_reserve")
++        if type(reserve) is not int or reserve < 0:
++            raise ValueError("LNbits returned no fee reserve")
++        return reserve
++
++    # ------------------------------------------------------------ create invoice
++    async def create_invoice(
++        self,
++        amount: Amount,
++        memo: Optional[str] = None,
++        description_hash: Optional[bytes] = None,
++        unhashed_description: Optional[bytes] = None,
++    ) -> InvoiceResponse:
++        self.assert_unit_supported(amount.unit)
++        sats = amount.to(Unit.sat).amount
++        # LNbits defaults `out` to true, so it must be sent explicitly.
++        data: dict = {"out": False, "amount": sats, "unit": "sat", "memo": memo or ""}
++        if description_hash:
++            data["description_hash"] = description_hash.hex()
++        if unhashed_description:
++            data["unhashed_description"] = unhashed_description.hex()
++        try:
++            r = await self.client.post(f"{self.endpoint}/api/v1/payments", json=data)
++            r.raise_for_status()
++            resp = r.json()
++        except Exception as exc:
++            logger.error(f"LNbitsWallet create_invoice error: {exc}")
++            return InvoiceResponse(ok=False, error_message=str(exc))
++
++        payment_hash = resp.get("payment_hash")
++        request = resp.get("bolt11") or resp.get("payment_request")
++        if not payment_hash or not request or resp.get("amount") != sats * 1000:
++            return InvoiceResponse(
++                ok=False, error_message="LNbits returned an unexpected invoice"
++            )
++        return InvoiceResponse(ok=True, checking_id=payment_hash, payment_request=request)
++
++    # --------------------------------------------------------------- pay invoice
++    async def pay_invoice(
++        self, quote: MeltQuote, fee_limit_msat: int
++    ) -> PaymentResponse:
++        try:
++            decoded = bolt11lib.decode(quote.request)
++            payment_hash = decoded.payment_hash
++            amount_msat = int(decoded.amount_msat or 0)
++        except Exception:
++            return PaymentResponse(
++                result=PaymentResult.FAILED, error_message="Invalid Lightning invoice."
++            )
++        if not payment_hash or amount_msat <= 0:
++            return PaymentResponse(
++                result=PaymentResult.FAILED,
++                checking_id=payment_hash,
++                error_message="Invalid Lightning invoice.",
++            )
++        # LNbits caps the node's routing fee at its own reserve, not at the
++        # quote's. A quote below that reserve could make the mint pay the
++        # difference from other users' backing, so it is refused unsent.
++        try:
++            reserve_msat = await self._fee_reserve_msat(amount_msat, quote.request)
++        except Exception as exc:
++            return self._failed_before_sending(
++                payment_hash, quote, f"LNbits fee reserve unavailable: {exc}"
++            )
++        if fee_limit_msat < reserve_msat:
++            return self._failed_before_sending(
++                payment_hash, quote, "Request a new Lightning fee quote."
++            )
++
++        try:
++            r = await self.client.post(
++                f"{self.endpoint}/api/v1/payments",
++                json={"out": True, "payment_request": quote.request},
++                timeout=60,
++            )
++        except Exception as exc:
++            # No response does not establish whether LNbits accepted it.
++            logger.warning(f"LNbitsWallet pay_invoice: acceptance unknown: {exc}")
++            return PaymentResponse(
++                result=PaymentResult.ERROR, checking_id=payment_hash, error_message=str(exc)
++            )
++
++        if r.is_success:
++            try:
++                resp = r.json()
++            except ValueError:
++                resp = {}
++            if resp.get("payment_hash") == payment_hash and resp.get("amount", 0) < 0:
++                return self._payment_response(payment_hash, resp)
++
++        # Refused or unreadable. LNbits creates its record before paying, so
++        # its absence means nothing was sent.
++        try:
++            data = await self._lookup(payment_hash)
++        except Exception as exc:
++            return PaymentResponse(
++                result=PaymentResult.ERROR, checking_id=payment_hash, error_message=str(exc)
++            )
++        detail = ""
++        try:
++            detail = str(r.json().get("detail") or "")
++        except Exception:
++            detail = r.text[:300]
++        if data is None:
++            return self._failed_before_sending(
++                payment_hash, quote, detail or f"LNbits refused the payment ({r.status_code})"
++            )
++        if data["details"].get("amount", 0) >= 0:
++            # Only an incoming invoice with this hash: the payment was never made.
++            return self._failed_before_sending(
++                payment_hash, quote, detail or "LNbits refused the payment"
++            )
++        return self._payment_response(payment_hash, data["details"], detail)
++
++    @staticmethod
++    def _payment_response(
++        payment_hash: str, payment: dict, error: str = ""
++    ) -> PaymentResponse:
++        status = payment.get("status")
++        if status == "success":
++            return PaymentResponse(
++                result=PaymentResult.SETTLED,
++                checking_id=payment_hash,
++                fee=Amount(Unit.msat, abs(int(payment.get("fee") or 0))),
++                preimage=payment.get("preimage"),
++            )
++        if status == "failed":
++            return PaymentResponse(
++                result=PaymentResult.FAILED,
++                checking_id=payment_hash,
++                error_message=error or "LNbits: payment failed",
++            )
++        return PaymentResponse(result=PaymentResult.PENDING, checking_id=payment_hash)
++
++    # --------------------------------------------------------------- status: in
++    async def get_invoice_status(self, checking_id: str) -> PaymentStatus:
++        """checking_id = payment hash of a mint (incoming) invoice."""
++        try:
++            data = await self._lookup(checking_id)
++        except Exception as exc:
++            return PaymentStatus(result=PaymentStatusResult.ERROR, error_message=str(exc))
++        if data is None:
++            return PaymentStatus(result=PaymentStatusResult.NOT_FOUND)
++        details = data["details"]
++        amount_msat = details.get("amount")
++        if type(amount_msat) is not int or amount_msat <= 0:
++            return PaymentStatus(
++                result=PaymentStatusResult.ERROR,
++                error_message="LNbits record is not an incoming payment",
++            )
++        if data.get("paid") is True and details.get("status") == "success":
++            # LNbits credits the wallet the invoice amount once the node settles
++            # it, so the paid amount is spendable in this wallet.
++            return PaymentStatus(
++                result=PaymentStatusResult.SETTLED,
++                amount_paid=Amount(Unit.sat, amount_msat // 1000),
++                preimage=data.get("preimage"),
++            )
++        if details.get("status") == "failed":
++            return PaymentStatus(result=PaymentStatusResult.FAILED)
++        return PaymentStatus(result=PaymentStatusResult.PENDING)
++
++    # -------------------------------------------------------------- status: out
++    async def get_payment_status(self, checking_id: str) -> PaymentStatus:
++        """checking_id = payment hash of a melt (outgoing) payment."""
++        try:
++            data = await self._lookup(checking_id)
++        except Exception as exc:
++            return PaymentStatus(result=PaymentStatusResult.ERROR, error_message=str(exc))
++        # LNbits lists a wallet's outgoing record before an incoming one.
++        if data is None or data["details"].get("amount", 0) >= 0:
++            if (checking_id or "").lower() in self._failed_sends:
++                return PaymentStatus(
++                    result=PaymentStatusResult.FAILED,
++                    error_message="LNbits refused the payment before sending",
++                )
++            return PaymentStatus(result=PaymentStatusResult.NOT_FOUND)
++        details = data["details"]
++        if data.get("paid") is True and details.get("status") == "success":
++            return PaymentStatus(
++                result=PaymentStatusResult.SETTLED,
++                fee=Amount(Unit.msat, abs(int(details.get("fee") or 0))),
++                preimage=data.get("preimage"),
++            )
++        if details.get("status") == "failed":
++            return PaymentStatus(
++                result=PaymentStatusResult.FAILED, error_message="LNbits: payment failed"
++            )
++        return PaymentStatus(result=PaymentStatusResult.PENDING)
++
++    # ---------------------------------------------------------------- fee quote
++    async def get_payment_quote(
++        self, melt_quote: PostMeltQuoteRequest
++    ) -> PaymentQuoteResponse:
++        decoded = bolt11lib.decode(melt_quote.request)
++        amount_msat = decoded.amount_msat
++        if not amount_msat:
++            raise AmountlessInvoiceNotSupportedError("invoice has no amount")
++        # The greatest of the mint's reserve settings and LNbits' own reserve,
++        # which is also the routing fee LNbits lets the node spend.
++        fee_msat = max(
++            await self._fee_reserve_msat(amount_msat, melt_quote.request),
++            amount_msat * settings.lightning_fee_percent / 100,
++            settings.lightning_reserve_fee_min,
++        )
++        return PaymentQuoteResponse(
++            checking_id=decoded.payment_hash,
++            amount=Amount(Unit.sat, (amount_msat + 999) // 1000),
++            fee=Amount(Unit.sat, math.ceil(fee_msat / 1000)),
++        )
++
++    async def paid_invoices_stream(self) -> AsyncGenerator[str, None]:
++        # Not advertised (supports_incoming_payment_stream is False); wallets poll.
++        return
++        yield
+diff --git a/cashu/mint/ledger.py b/cashu/mint/ledger.py
+--- a/cashu/mint/ledger.py	2026-12-20 21:20:33
++++ b/cashu/mint/ledger.py	2026-12-20 21:27:35
+@@ -844,7 +844,8 @@
+             reported_paid = (
+                 status.amount_paid.to(unit).amount if status.amount_paid else None
+             )
+-            if method == Method.bolt11 and isinstance(backend, PhoenixdWallet):
++            from ..lightning.lnbits import LNbitsWallet
++            if method == Method.bolt11 and isinstance(backend, (PhoenixdWallet, LNbitsWallet)):
+                 if not status.settled or reported_paid != quote.amount:
+                     return quote
+             if status.settled and reported_paid is None:

@@ -6,6 +6,17 @@ export type PhoenixdConnection = {
   password: string
 }
 
+/** One LNbits wallet's API, reached over the bridge with its admin key. */
+export type LnbitsConnection = {
+  url: string
+  key: string
+}
+
+/** The Lightning backend chosen once in Lightning Backend. */
+export type LightningConnection =
+  | ({ backend: 'phoenixd' } & PhoenixdConnection)
+  | ({ backend: 'lnbits' } & LnbitsConnection)
+
 /** The Electrum server the onchain backend reads the chain from, or null. */
 export type OnchainConnection = {
   electrumUrl: string
@@ -25,6 +36,9 @@ export const ONCHAIN_STATUS_FILE = `${ONCHAIN_DIR}/status.json`
 
 /** phoenixd keeps no record of payments it rejects up front; the mint does. */
 export const PHOENIXD_FAILED_SENDS_FILE = '/data/phoenixd-failed-sends.jsonl'
+
+/** Likewise for payments LNbits refuses before sending (patch 0009). */
+export const LNBITS_FAILED_SENDS_FILE = '/data/lnbits-failed-sends.jsonl'
 
 /** The onchain backend config Nutshell reads from MINT_PAYMENT_BACKENDS. */
 export const buildOnchainBackend = (
@@ -60,7 +74,7 @@ export const buildOnchainBackend = (
 export const buildMintEnvironment = (
   config: ConfigType | null,
   seed: string,
-  phoenixd: PhoenixdConnection,
+  lightning: LightningConnection,
   onchain: OnchainConnection,
 ): Record<string, string> => {
   const mintInfo = config?.mint_info
@@ -73,10 +87,19 @@ export const buildMintEnvironment = (
       mintInfo?.description || 'A private Cashu eCash mint.',
     MINT_INFO_DESCRIPTION_LONG: mintInfo?.description_long ?? '',
     MINT_INFO_MOTD: mintInfo?.motd ?? '',
-    MINT_BACKEND_BOLT11_SAT: 'PhoenixdWallet',
-    MINT_PHOENIXD_URL: phoenixd.url,
-    MINT_PHOENIXD_API_PASSWORD: phoenixd.password,
-    MINT_PHOENIXD_FAILED_SENDS_FILE: PHOENIXD_FAILED_SENDS_FILE,
+    ...(lightning.backend === 'lnbits'
+      ? {
+          MINT_BACKEND_BOLT11_SAT: 'LNbitsWallet',
+          MINT_LNBITS_ENDPOINT: lightning.url,
+          MINT_LNBITS_KEY: lightning.key,
+          MINT_LNBITS_FAILED_SENDS_FILE: LNBITS_FAILED_SENDS_FILE,
+        }
+      : {
+          MINT_BACKEND_BOLT11_SAT: 'PhoenixdWallet',
+          MINT_PHOENIXD_URL: lightning.url,
+          MINT_PHOENIXD_API_PASSWORD: lightning.password,
+          MINT_PHOENIXD_FAILED_SENDS_FILE: PHOENIXD_FAILED_SENDS_FILE,
+        }),
     LIGHTNING_FEE_PERCENT: String(fees?.fee_percent ?? 0.4),
     // The setting is in sats; Nutshell reads LIGHTNING_RESERVE_FEE_MIN in msat.
     LIGHTNING_RESERVE_FEE_MIN: String((fees?.fee_reserve_min ?? 100) * 1000),
@@ -118,9 +141,10 @@ export const buildMintEnvironment = (
     env.MINT_MAX_BALANCE = String(advanced.max_balance)
   }
 
-  if (config?.onchain.enabled && onchain) {
+  // Onchain pays out through phoenixd, so it exists only with that backend.
+  if (config?.onchain.enabled && onchain && lightning.backend === 'phoenixd') {
     env.MINT_PAYMENT_BACKENDS = JSON.stringify([
-      buildOnchainBackend(config.onchain, phoenixd, onchain.electrumUrl),
+      buildOnchainBackend(config.onchain, lightning, onchain.electrumUrl),
     ])
   }
 

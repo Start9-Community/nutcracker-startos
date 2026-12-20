@@ -25,7 +25,7 @@ RUN set -eux; cd /app; \
 COPY bdk-requirements.txt /tmp/bdk-requirements.txt
 RUN pip install --no-cache-dir --require-hashes -r /tmp/bdk-requirements.txt \
     && rm /tmp/bdk-requirements.txt \
-    && python -c "import bdkpython, cashu.payment.onchain_phoenixd, cashu.lightning.phoenixd"
+    && python -c "import bdkpython, cashu.payment.onchain_phoenixd, cashu.lightning.phoenixd, cashu.lightning.lnbits"
 
 # The dashboard reads only the published statistics snapshot.
 COPY --from=admin-ui /usr/local/bin/node /usr/local/bin/node

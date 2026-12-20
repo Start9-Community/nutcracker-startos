@@ -103,7 +103,12 @@ export const configureOnchain = sdk.Action.withInput(
     ),
     allowedStatuses: 'any',
     group: null,
-    visibility: 'enabled',
+    // Onchain pays out and sweeps through phoenixd.
+    visibility:
+      (await configYaml.read((c) => c.lightning.backend).const(effects)) ===
+      'lnbits'
+        ? { disabled: i18n('Onchain needs the phoenixd Lightning backend.') }
+        : 'enabled',
   }),
 
   inputSpec,
@@ -111,6 +116,11 @@ export const configureOnchain = sdk.Action.withInput(
   async ({ effects }) => (await configYaml.read((c) => c.onchain).once()) ?? {},
 
   async ({ effects, input }) => {
+    if (
+      (await configYaml.read((c) => c.lightning.backend).once()) === 'lnbits'
+    ) {
+      throw new Error(i18n('Onchain needs the phoenixd Lightning backend.'))
+    }
     await configYaml.merge(effects, { onchain: input })
   },
 )
