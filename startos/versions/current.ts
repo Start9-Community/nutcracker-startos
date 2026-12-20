@@ -1,18 +1,18 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.22.1:8',
+  version: '0.22.1:9',
   releaseNotes: {
     en_US:
-      'Limits onchain deposit sweeps to 64 inputs and 5% in mining fees. New deposit outputs must meet the configured minimum. Previously confirmed deposits keep their credit.',
+      "New mints choose their Lightning backend once at setup: phoenixd, as before, or a single LNbits wallet that holds only the mint's funds. With LNbits, Lightning deposits are open and onchain is unavailable. Existing mints stay on phoenixd.",
     es_ES:
-      'Limita los barridos a 64 entradas y a un 5% en comisiones de minería. Las nuevas salidas deben alcanzar el mínimo. Los depósitos ya confirmados conservan su crédito.',
+      'Las nuevas casas de moneda eligen su backend Lightning una sola vez al configurarse: phoenixd, como hasta ahora, o una única cartera de LNbits que solo guarda los fondos de la casa de moneda. Con LNbits, los depósitos Lightning están abiertos y onchain no está disponible. Las casas de moneda existentes siguen con phoenixd.',
     de_DE:
-      'Einzahlungen werden mit höchstens 64 Eingängen und 5% Mining-Gebühren weitergeleitet. Neue Einzahlungsausgänge müssen den Mindestbetrag erreichen. Bereits bestätigte Einzahlungen behalten ihre Gutschrift.',
+      'Neue Mints wählen ihr Lightning-Backend einmalig bei der Einrichtung: phoenixd wie bisher oder eine einzelne LNbits-Wallet, die nur das Guthaben des Mints hält. Mit LNbits sind Lightning-Einzahlungen offen und Onchain ist nicht verfügbar. Bestehende Mints bleiben bei phoenixd.',
     pl_PL:
-      'Transakcje zbiorcze mają najwyżej 64 wejścia i 5% opłaty górniczej. Nowe wyjścia wpłat muszą osiągnąć minimum. Wcześniej potwierdzone wpłaty zachowują uznanie.',
+      'Nowe mennice wybierają backend Lightning raz podczas konfiguracji: phoenixd, jak dotąd, albo jeden portfel LNbits przechowujący wyłącznie środki mennicy. Z LNbits wpłaty Lightning są otwarte, a onchain jest niedostępny. Istniejące mennice pozostają przy phoenixd.',
     fr_FR:
-      'Les transferts groupés utilisent au plus 64 entrées et 5% de frais de minage. Les nouvelles sorties de dépôt doivent atteindre le minimum. Les dépôts déjà confirmés conservent leur crédit.',
+      'Les nouveaux mints choisissent leur backend Lightning une seule fois à la configuration : phoenixd, comme avant, ou un seul portefeuille LNbits qui ne contient que les fonds du mint. Avec LNbits, les dépôts Lightning sont ouverts et l’onchain est indisponible. Les mints existants restent sur phoenixd.',
   },
   migrations: {
     up: async ({ effects }) => {},

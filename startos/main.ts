@@ -3,9 +3,11 @@ import type { manifest as phoenixdManifest } from 'phoenixd-startos/startos/mani
 import { configYaml } from './fileModels/config.yaml'
 import { storeJson } from './fileModels/store.json'
 import { i18n } from './i18n'
+import { readLnbitsKey } from './lnbits'
 import {
   buildMintEnvironment,
   DEPOSIT_MNEMONIC_FILE,
+  LightningConnection,
   MINT_PORT,
   ONCHAIN_DIR,
   OnchainConnection,
@@ -17,6 +19,8 @@ import {
   adminUiUser,
   fulcrumElectrumPort,
   fulcrumHostId,
+  lnbitsHostId,
+  lnbitsPort,
   mintDatabaseDir,
   mintSeedFile,
   phoenixdHostId,
@@ -51,26 +55,59 @@ export const main = sdk.setupMain(async ({ effects }) => {
     .readFile(mintSeedFile, 'utf-8')
     .catch(() => '')
 
-  // The bridge address changes only when phoenixd is installed, uninstalled or
-  // rebound, so `.const()` restarts the mint exactly then.
-  const phoenixdAddress = await sdk.host
-    .getBridgeAddress(effects, {
-      packageId: 'phoenixd',
-      hostId: phoenixdHostId,
-      internalPort: phoenixdPort,
-      ssl: false,
-    })
-    .const()
-  if (!phoenixdAddress) {
+  // Chosen once, before the first start; the critical task enforces it.
+  const backend = config?.lightning.backend
+  if (!backend) {
     throw new Error(
       i18n(
-        'phoenixd is not reachable on the internal network. Make sure phoenixd is installed and running.',
+        'Choose the Lightning backend in Lightning Backend before starting the mint.',
       ),
     )
   }
 
+  // A bridge address changes only when its package is installed, uninstalled
+  // or rebound, so `.const()` restarts the mint exactly then.
+  let lnbitsUrl = ''
+  let phoenixdUrl = ''
+  if (backend === 'lnbits') {
+    const lnbitsAddress = await sdk.host
+      .getBridgeAddress(effects, {
+        packageId: 'lnbits',
+        hostId: lnbitsHostId,
+        internalPort: lnbitsPort,
+        ssl: false,
+      })
+      .const()
+    if (!lnbitsAddress) {
+      throw new Error(
+        i18n(
+          'LNbits is not reachable on the internal network. Make sure LNbits is installed and running.',
+        ),
+      )
+    }
+    lnbitsUrl = `http://${lnbitsAddress}`
+  } else {
+    const phoenixdAddress = await sdk.host
+      .getBridgeAddress(effects, {
+        packageId: 'phoenixd',
+        hostId: phoenixdHostId,
+        internalPort: phoenixdPort,
+        ssl: false,
+      })
+      .const()
+    if (!phoenixdAddress) {
+      throw new Error(
+        i18n(
+          'phoenixd is not reachable on the internal network. Make sure phoenixd is installed and running.',
+        ),
+      )
+    }
+    phoenixdUrl = `http://${phoenixdAddress}`
+  }
+
+  // Onchain pays out through phoenixd, so it never runs with LNbits.
   let onchain: OnchainConnection = null
-  if (config?.onchain.enabled) {
+  if (backend === 'phoenixd' && config?.onchain.enabled) {
     const electrumAddress = await sdk.host
       .getBridgeAddress(effects, {
         packageId: 'fulcrum',
@@ -96,29 +133,43 @@ export const main = sdk.setupMain(async ({ effects }) => {
     readonly: false,
   })
 
+  // phoenixd's password export is mounted only for phoenixd; LNbits needs no
+  // mount, only the one wallet key stored on this package's own volume.
   const subcontainer = sdk.SubContainer.of(
     effects,
     { imageId: 'main' },
-    dataVolume.mountDependency<typeof phoenixdManifest>({
-      dependencyId: 'phoenixd',
-      volumeId: 'public',
-      subpath: 'full',
-      mountpoint: phoenixdMountpoint,
-      readonly: true,
-    }),
+    backend === 'phoenixd'
+      ? dataVolume.mountDependency<typeof phoenixdManifest>({
+          dependencyId: 'phoenixd',
+          volumeId: 'public',
+          subpath: 'full',
+          mountpoint: phoenixdMountpoint,
+          readonly: true,
+        })
+      : dataVolume,
     'nutcracker-sub',
   )
 
-  const phoenixdPassword = await readPhoenixdHttpPassword(
-    await subcontainer.rootfs,
-  )
+  let lightning: LightningConnection
+  if (backend === 'lnbits') {
+    const key = await readLnbitsKey()
+    if (!key) {
+      throw new Error(
+        i18n(
+          "The LNbits wallet's admin key is missing. Enter it with LNbits Wallet Key.",
+        ),
+      )
+    }
+    lightning = { backend, url: lnbitsUrl, key }
+  } else {
+    lightning = {
+      backend,
+      url: phoenixdUrl,
+      password: await readPhoenixdHttpPassword(await subcontainer.rootfs),
+    }
+  }
 
-  const env = buildMintEnvironment(
-    config,
-    String(seed),
-    { url: `http://${phoenixdAddress}`, password: phoenixdPassword },
-    onchain,
-  )
+  const env = buildMintEnvironment(config, String(seed), lightning, onchain)
 
   const daemons = sdk.Daemons.of(effects).addOneshot('deposit-wallet', () =>
     onchain
@@ -182,9 +233,12 @@ export const main = sdk.setupMain(async ({ effects }) => {
           }
           return {
             result: 'disabled',
-            message: i18n(
-              'Paused until phoenixd can verify spendable receipts.',
-            ),
+            message:
+              backend === 'phoenixd'
+                ? i18n('Paused until phoenixd can verify spendable receipts.')
+                : i18n(
+                    'The mint is not offering Lightning deposits. Check its log.',
+                  ),
           }
         } catch {
           return {

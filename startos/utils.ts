@@ -32,3 +32,11 @@ export const phoenixdMountpoint = '/mnt/phoenixd'
 // From fulcrum-startos's interfaces.ts and utils.ts, inlined for the same reason.
 export const fulcrumHostId = 'main'
 export const fulcrumElectrumPort = 50001
+
+// From lnbits-startos's interfaces.ts and utils.ts, inlined for the same reason.
+// LNbits serves plain HTTP on the bridge; StartOS terminates TLS outside it.
+export const lnbitsHostId = 'main'
+export const lnbitsPort = 5000
+
+/** The LNbits wallet's admin key, relative to the main volume (mode 600). */
+export const lnbitsKeyFile = 'lnbits-admin-key'

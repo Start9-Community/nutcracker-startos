@@ -74,7 +74,18 @@ const onchainShape = z
     sweep_max_age_hours: 24,
   })
 
+// Chosen once by Lightning Backend and then never changed: the backend holds
+// the bitcoin behind every token issued. null until that choice is made.
+// lnbits_wallet_id pins the LNbits wallet, so a new key must open the same one.
+const lightningShape = z
+  .looseObject({
+    backend: z.enum(['phoenixd', 'lnbits']).nullable().catch(null),
+    lnbits_wallet_id: z.string().catch(''),
+  })
+  .catch({ backend: null, lnbits_wallet_id: '' })
+
 const shape = z.looseObject({
+  lightning: lightningShape,
   mint_info: mintInfoShape,
   fees: feesShape,
   advanced: advancedShape,
@@ -82,6 +93,7 @@ const shape = z.looseObject({
 })
 
 export type ConfigType = z.infer<typeof shape>
+export type LightningBackend = NonNullable<ConfigType['lightning']['backend']>
 
 export const configYaml = FileHelper.yaml(
   { base: sdk.volumes.main, subpath: 'startos/config.yaml' },

@@ -2,6 +2,7 @@ import { configYaml } from '../fileModels/config.yaml'
 import { i18n } from '../i18n'
 import { sdk } from '../sdk'
 import { MINT_HOST, MINT_PORT, ONCHAIN_STATUS_FILE } from '../mintEnvironment'
+import { checkLnbitsKey, lnbitsEndpoint, readLnbitsKey } from '../lnbits'
 import { depositMnemonicFile, mintDatabaseFile, mintSeedFile } from '../utils'
 
 export const showMintInfo = sdk.Action.withoutInput(
@@ -23,6 +24,19 @@ export const showMintInfo = sdk.Action.withoutInput(
 
   async ({ effects }) => {
     const logLevel = await configYaml.read((c) => c.advanced.log_level).once()
+    const backend = await configYaml.read((c) => c.lightning.backend).once()
+    // Read live, without spending: the key opens the wallet's balance only.
+    let lnbitsWallet = i18n('Not available yet')
+    if (backend === 'lnbits') {
+      const key = await readLnbitsKey()
+      const endpoint = key ? await lnbitsEndpoint(effects) : null
+      if (!key) lnbitsWallet = i18n('Missing')
+      else if (endpoint) {
+        lnbitsWallet = await checkLnbitsKey(endpoint, key)
+          .then((w) => `${w.name || w.id}: ${w.balanceSat} sats`)
+          .catch(() => i18n('Not available yet'))
+      }
+    }
     const onchainEnabled =
       (await configYaml.read((c) => c.onchain.enabled).once()) ?? false
     const hasDepositPhrase = await sdk.volumes.main
@@ -63,12 +77,33 @@ export const showMintInfo = sdk.Action.withoutInput(
               'The wallet backend the mint settles payments through.',
             ),
             type: 'single',
-            value: 'PhoenixdWallet (phoenixd)',
+            value:
+              backend === 'lnbits'
+                ? i18n('LNbitsWallet (one LNbits wallet), locked')
+                : backend === 'phoenixd'
+                  ? i18n('PhoenixdWallet (phoenixd), locked')
+                  : i18n('Not chosen yet'),
             copyable: false,
             qr: false,
             masked: false,
             launchable: false,
           },
+          ...(backend === 'lnbits'
+            ? [
+                {
+                  name: i18n('LNbits Wallet'),
+                  description: i18n(
+                    "The mint's LNbits wallet and its balance, read from LNbits now. The key is never shown.",
+                  ),
+                  type: 'single' as const,
+                  value: lnbitsWallet,
+                  copyable: false,
+                  qr: false,
+                  masked: false,
+                  launchable: false,
+                },
+              ]
+            : []),
           {
             name: i18n('Onchain'),
             description: i18n(
